@@ -1,0 +1,12 @@
+# Compiled binaries
+test_poptrie
+test_cpp
+
+
+# Object files
+*.o
+t/util/*.o
+
+# Documentation (ignored as requested)
+docs/
+deps/
