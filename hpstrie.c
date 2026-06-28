@@ -1,0 +1,801 @@
+/*
+ * hpstrie.c - Hybrid Poptrie/LOUDS-Sparse Implementation.
+ */
+
+#include "hpstrie.h"
+#include <string.h>
+
+/* HPS-Trie Builder structure */
+typedef struct {
+  poptrie_node_t *nodes;
+  u32 nodes_cap;
+  u32 nodes_len;
+
+  poptrie_leaf_t *leaves;
+  u32 leaves_cap;
+  u32 leaves_len;
+
+  succinct_trie_desc_t *succinct_descs;
+  u32 succinct_descs_cap;
+  u32 succinct_descs_len;
+
+  poptrie_leaf_t *succinct_leaves;
+  u32 succinct_leaves_cap;
+  u32 succinct_leaves_len;
+} hpstrie_builder_t;
+
+static u32 builder_alloc_nodes(arena_t *a, hpstrie_builder_t *b, u32 count,
+                               int *err) {
+  if (*err)
+    return 0;
+  if (b->nodes_len + count > b->nodes_cap) {
+    u32 new_cap = b->nodes_cap * 2;
+    if (new_cap < b->nodes_len + count) {
+      new_cap = b->nodes_len + count;
+    }
+    poptrie_node_t *new_nodes = (poptrie_node_t *)arena_realloc(
+        a, b->nodes, sizeof(poptrie_node_t) * b->nodes_cap,
+        sizeof(poptrie_node_t) * new_cap, POPTRIE_NODE_ALIGN);
+    if (!new_nodes) {
+      *err = 1;
+      return 0;
+    }
+    b->nodes = new_nodes;
+    b->nodes_cap = new_cap;
+  }
+  u32 idx = b->nodes_len;
+  b->nodes_len += count;
+  return idx;
+}
+
+static u32 builder_alloc_leaves(arena_t *a, hpstrie_builder_t *b, u32 count,
+                                int *err) {
+  if (*err)
+    return 0;
+  if (!POPTRIE_INDEX_ONLY_VAL && b->leaves_len + count > b->leaves_cap) {
+    u32 new_cap = b->leaves_cap * 2;
+    if (new_cap < b->leaves_len + count) {
+      new_cap = b->leaves_len + count;
+    }
+    poptrie_leaf_t *new_leaves = (poptrie_leaf_t *)arena_realloc(
+        a, b->leaves, sizeof(poptrie_leaf_t) * b->leaves_cap,
+        sizeof(poptrie_leaf_t) * new_cap, 8);
+    if (!new_leaves) {
+      *err = 1;
+      return 0;
+    }
+    b->leaves = new_leaves;
+    b->leaves_cap = new_cap;
+  }
+  u32 idx = b->leaves_len;
+  b->leaves_len += count;
+  return idx;
+}
+
+static succinct_build_node_t *temp_node_new(arena_t *a) {
+  succinct_build_node_t *node = (succinct_build_node_t *)a->alloc_fn(
+      sizeof(succinct_build_node_t), a->user_data);
+  if (node) {
+    memset(node, 0, sizeof(succinct_build_node_t));
+  }
+  return node;
+}
+
+/* Helper to build temporary succinct trees */
+static succinct_build_node_t *
+build_temp_succinct_tree4(arena_t *a, const rib4_node_t *rib_root, u32 path,
+                          int path_len, int max_depth) {
+  succinct_build_node_t *node = temp_node_new(a);
+  if (!node)
+    return NULL;
+
+  if (path_len == max_depth) {
+    node->is_leaf = 1;
+    u32 lpm_val = 0;
+    if (rib4_lpm(rib_root, path, path_len, &lpm_val)) {
+      node->value = lpm_val;
+    } else {
+      node->value = 0;
+    }
+    return node;
+  }
+
+  int has_desc = rib4_has_descendants(rib_root, path, path_len);
+  if (!has_desc) {
+    node->is_leaf = 1;
+    u32 lpm_val = 0;
+    if (rib4_lpm(rib_root, path, path_len, &lpm_val)) {
+      node->value = lpm_val;
+    } else {
+      node->value = 0;
+    }
+    return node;
+  }
+
+  node->is_leaf = 0;
+  node->left =
+      build_temp_succinct_tree4(a, rib_root, path, path_len + 1, max_depth);
+  node->right = build_temp_succinct_tree4(
+      a, rib_root, path | (1U << (31 - path_len)), path_len + 1, max_depth);
+
+  if (!node->left || !node->right) {
+    free_temp_succinct_tree(a, node);
+    return NULL;
+  }
+
+  return node;
+}
+
+static void build_hpstrie4_node(arena_t *a, hpstrie_builder_t *b,
+                                const rib4_node_t *rib_root, u32 path,
+                                int path_len, u32 node_idx, int *err) {
+  if (*err)
+    return;
+
+  u64 vector = 0;
+  u64 leafvec = 0;
+  u32 next_nodes[64];
+  u32 next_leaves[64];
+  int next_nodes_count = 0;
+  int next_leaves_count = 0;
+  u32 inherited_val = 0;
+
+  rib4_lpm(rib_root, path, path_len, &inherited_val);
+
+  int i;
+  for (i = 0; i < 64; i++) {
+    int rem = 32 - path_len;
+    u32 sub_path;
+    int sub_path_len;
+
+    if (rem >= 6) {
+      sub_path = path | ((u32)i << (rem - 6));
+      sub_path_len = path_len + 6;
+    } else {
+      sub_path = path | ((u32)(i >> (6 - rem)));
+      sub_path_len = 32;
+    }
+
+    if (sub_path_len == 32) {
+      u32 val = inherited_val;
+      if (rib4_lpm(rib_root, sub_path, 32, &val)) {
+        leafvec |= (1ULL << i);
+        next_leaves[next_leaves_count++] = val;
+      }
+    } else {
+      int has_desc = rib4_has_descendants(rib_root, sub_path, sub_path_len);
+      if (has_desc) {
+        vector |= (1ULL << i);
+        next_nodes[next_nodes_count++] = sub_path;
+      } else {
+        u32 val = inherited_val;
+        if (rib4_lpm(rib_root, sub_path, sub_path_len, &val)) {
+          leafvec |= (1ULL << i);
+          next_leaves[next_leaves_count++] = val;
+        }
+      }
+    }
+  }
+
+  u32 base0 = 0;
+  u32 base1 = 0;
+
+  if (next_leaves_count > 0) {
+    base0 = builder_alloc_leaves(a, b, next_leaves_count, err);
+    if (*err)
+      return;
+    if (!POPTRIE_INDEX_ONLY_VAL) {
+      for (i = 0; i < next_leaves_count; i++) {
+        b->leaves[base0 + i] = next_leaves[i];
+      }
+    }
+  }
+
+  if (next_nodes_count > 0) {
+    base1 = builder_alloc_nodes(a, b, next_nodes_count, err);
+    if (*err)
+      return;
+  }
+
+  b->nodes[node_idx].vector = vector;
+  b->nodes[node_idx].leafvec = leafvec;
+  b->nodes[node_idx].base0 = base0;
+  b->nodes[node_idx].base1 = base1;
+
+  for (i = 0; i < next_nodes_count; i++) {
+    u32 sub_path = next_nodes[i];
+    int sub_path_len = path_len + 6;
+
+    /* Build a temporary succinct tree to check its size */
+    succinct_build_node_t *temp_tree =
+        build_temp_succinct_tree4(a, rib_root, sub_path, sub_path_len, 32);
+    if (!temp_tree) {
+      *err = 1;
+      return;
+    }
+
+    u32 internal_nodes = count_temp_internal_nodes(temp_tree);
+
+    /* Hybrid threshold: if the subtree has <= 62 internal nodes, make it
+     * succinct
+     */
+    if (internal_nodes <= SUCCINCT_MAX_NODES) {
+      /* Mark this slot in the poptrie node as empty, but point base0 to the
+       * succinct descriptor */
+      b->nodes[base1 + i].vector = 0;
+      b->nodes[base1 + i].leafvec = 0;
+
+      u32 desc_idx = serialize_succinct_tree(
+          a, &b->succinct_descs, &b->succinct_descs_len, &b->succinct_descs_cap,
+          &b->succinct_leaves, &b->succinct_leaves_len, &b->succinct_leaves_cap,
+          temp_tree);
+
+      if (desc_idx == 0xFFFFFFFF) {
+        *err = 1;
+        free_temp_succinct_tree(a, temp_tree);
+        return;
+      }
+
+      b->nodes[base1 + i].base0 = desc_idx;
+      b->nodes[base1 + i].base1 = 0xFFFFFFFF; /* Sentinel for succinct child */
+    } else {
+      build_hpstrie4_node(a, b, rib_root, sub_path, sub_path_len, base1 + i,
+                          err);
+    }
+
+    free_temp_succinct_tree(a, temp_tree);
+  }
+}
+
+hpstrie4_t *hpstrie4_build(arena_t *a, const rib4_node_t *rib_root, int s) {
+  if (s > 24)
+    return NULL; /* Prevent arbitrary unbounded shift causing OOM */
+
+  hpstrie4_t *h = (hpstrie4_t *)arena_alloc(a, sizeof(hpstrie4_t), 8);
+  if (!h)
+    return NULL;
+
+  h->s = s;
+  h->direct = (u32 *)arena_alloc(a, (1ULL << s) * sizeof(u32), 8);
+  if (!h->direct)
+    return NULL;
+
+  hpstrie_builder_t b;
+  b.nodes_cap = 1024;
+  b.nodes = (poptrie_node_t *)arena_alloc(
+      a, sizeof(poptrie_node_t) * b.nodes_cap, POPTRIE_NODE_ALIGN);
+  b.nodes_len = 0;
+
+  b.leaves_len = 0;
+  b.succinct_leaves_len = 0;
+  b.succinct_descs_len = 0;
+
+  if (!POPTRIE_INDEX_ONLY_VAL) {
+    b.leaves_cap = 1024;
+    b.leaves = (poptrie_leaf_t *)arena_alloc(
+        a, sizeof(poptrie_leaf_t) * b.leaves_cap, 8);
+    b.succinct_leaves_cap = 1024;
+    b.succinct_leaves = (poptrie_leaf_t *)arena_alloc(
+        a, sizeof(poptrie_leaf_t) * b.succinct_leaves_cap, 8);
+  } else {
+    b.leaves = NULL;
+    b.leaves_cap = 0;
+    b.succinct_leaves = NULL;
+    b.succinct_leaves_cap = 0;
+  }
+  b.succinct_descs_cap = 256;
+  b.succinct_descs = (succinct_trie_desc_t *)arena_alloc(
+      a, sizeof(succinct_trie_desc_t) * b.succinct_descs_cap,
+      SUCCINCT_DESC_ALIGN);
+
+  if (!b.nodes || (!b.leaves && !POPTRIE_INDEX_ONLY_VAL) ||
+      (!b.succinct_leaves && !POPTRIE_INDEX_ONLY_VAL) || !b.succinct_descs)
+    return NULL;
+
+  int err = 0;
+  u32 i;
+  for (i = 0; i < (1U << s); i++) {
+    u32 path = i << (32 - s);
+    int has_desc = rib4_has_descendants(rib_root, path, s);
+
+    if (has_desc) {
+      succinct_build_node_t *temp_tree =
+          build_temp_succinct_tree4(a, rib_root, path, s, 32);
+      if (!temp_tree)
+        return NULL;
+
+      u32 internal_nodes = count_temp_internal_nodes(temp_tree);
+
+      if (internal_nodes <= SUCCINCT_MAX_NODES) {
+        u32 desc_idx = serialize_succinct_tree(
+            a, &b.succinct_descs, &b.succinct_descs_len, &b.succinct_descs_cap,
+            &b.succinct_leaves, &b.succinct_leaves_len, &b.succinct_leaves_cap,
+            temp_tree);
+        if (desc_idx == 0xFFFFFFFF) {
+          free_temp_succinct_tree(a, temp_tree);
+          return NULL;
+        }
+        h->direct[i] =
+            0x40000000 | desc_idx; /* 0x40000000 indicates succinct */
+      } else {
+        u32 node_idx = builder_alloc_nodes(a, &b, 1, &err);
+        if (err) {
+          free_temp_succinct_tree(a, temp_tree);
+          return NULL;
+        }
+        h->direct[i] = 0x80000000 | node_idx;
+        build_hpstrie4_node(a, &b, rib_root, path, s, node_idx, &err);
+        if (err) {
+          free_temp_succinct_tree(a, temp_tree);
+          return NULL;
+        }
+      }
+
+      free_temp_succinct_tree(a, temp_tree);
+    } else {
+      u32 lpm_val = 0;
+      if (rib4_lpm(rib_root, path, s, &lpm_val)) {
+        if (!POPTRIE_INDEX_ONLY_VAL) {
+          h->direct[i] = lpm_val;
+        } else {
+          u32 leaf_idx = builder_alloc_leaves(a, &b, 1, &err);
+          h->direct[i] = leaf_idx;
+        }
+      } else {
+        h->direct[i] = !POPTRIE_INDEX_ONLY_VAL ? 0 : 0xFFFFFFFF;
+      }
+    }
+  }
+
+  h->nodes = b.nodes;
+  h->nodes_len = b.nodes_len;
+  h->leaves = b.leaves;
+  h->leaves_len = b.leaves_len;
+  h->succinct_descs = b.succinct_descs;
+  h->succinct_descs_len = b.succinct_descs_len;
+  h->succinct_leaves = b.succinct_leaves;
+  h->succinct_leaves_len = b.succinct_leaves_len;
+
+  return h;
+}
+
+poptrie_leaf_t hpstrie4_lookup(const hpstrie4_t *p, u32 addr) {
+  u32 dir_idx = (p->s == 0) ? 0 : (addr >> (32 - p->s));
+  u32 entry = p->direct[dir_idx];
+  u32 node_idx;
+
+  if (POPTRIE_INDEX_ONLY_VAL && entry == 0xFFFFFFFF) {
+    return 0xFFFFFFFF;
+  }
+
+  if (!(entry & 0xC0000000)) {
+    return (poptrie_leaf_t)entry;
+  }
+
+  addr <<= p->s;
+
+  /* If it's a succinct trie directly from the direct table */
+  if (entry & 0x40000000) {
+    u32 desc_idx = entry & 0x3fffffff;
+    u32 succ_idx = succinct_trie4_lookup(p->succinct_descs, p->succinct_leaves,
+                                         desc_idx, addr);
+    return !POPTRIE_INDEX_ONLY_VAL
+               ? succ_idx
+               : ((succ_idx == 0xFFFFFFFF) ? 0xFFFFFFFF
+                                           : (p->leaves_len + succ_idx));
+  }
+
+  node_idx = entry & 0x3fffffff;
+
+  while (1) {
+    const poptrie_node_t *node = &p->nodes[node_idx];
+
+    /* If it's a pointer to a succinct trie */
+    if (node->vector == 0 && node->leafvec == 0 && node->base1 == 0xFFFFFFFF) {
+      u32 desc_idx = node->base0;
+      u32 succ_idx = succinct_trie4_lookup(p->succinct_descs,
+                                           p->succinct_leaves, desc_idx, addr);
+      return !POPTRIE_INDEX_ONLY_VAL
+                 ? succ_idx
+                 : ((succ_idx == 0xFFFFFFFF) ? 0xFFFFFFFF
+                                             : (p->leaves_len + succ_idx));
+    }
+
+    u32 chunk = addr >> 26;
+    addr <<= 6;
+    u64 bit = 1ULL << chunk;
+
+    if (node->vector & bit) {
+      u32 offset = __builtin_popcountll(node->vector & (bit - 1));
+      node_idx = node->base1 + offset;
+    } else if (node->leafvec & bit) {
+      u32 offset = __builtin_popcountll(node->leafvec & (bit - 1));
+      return !POPTRIE_INDEX_ONLY_VAL ? p->leaves[node->base0 + offset]
+                                     : (node->base0 + offset);
+    } else {
+      return !POPTRIE_INDEX_ONLY_VAL ? 0 : 0xFFFFFFFF;
+    }
+  }
+}
+
+/*
+ * IPv6 HPS-Trie Build
+ */
+
+static succinct_build_node_t *
+build_temp_succinct_tree6(arena_t *a, const rib6_node_t *rib_root,
+                          const u8 *path, int path_len, int max_depth) {
+  succinct_build_node_t *node = temp_node_new(a);
+  if (!node)
+    return NULL;
+
+  if (path_len == max_depth) {
+    node->is_leaf = 1;
+    u32 lpm_val = 0;
+    if (rib6_lpm(rib_root, path, path_len, &lpm_val)) {
+      node->value = lpm_val;
+    } else {
+      node->value = 0;
+    }
+    return node;
+  }
+
+  int has_desc = rib6_has_descendants(rib_root, path, path_len);
+  if (!has_desc) {
+    node->is_leaf = 1;
+    u32 lpm_val = 0;
+    if (rib6_lpm(rib_root, path, path_len, &lpm_val)) {
+      node->value = lpm_val;
+    } else {
+      node->value = 0;
+    }
+    return node;
+  }
+
+  node->is_leaf = 0;
+
+  u8 path_left[16];
+  u8 path_right[16];
+  memcpy(path_left, path, 16);
+  memcpy(path_right, path, 16);
+
+  int byte_idx = path_len >> 3;
+  int bit_idx = path_len & 7;
+
+  path_left[byte_idx] &= ~(1 << (7 - bit_idx));
+  path_right[byte_idx] |= (1 << (7 - bit_idx));
+
+  node->left = build_temp_succinct_tree6(a, rib_root, path_left, path_len + 1,
+                                         max_depth);
+  node->right = build_temp_succinct_tree6(a, rib_root, path_right, path_len + 1,
+                                          max_depth);
+
+  if (!node->left || !node->right) {
+    free_temp_succinct_tree(a, node);
+    return NULL;
+  }
+
+  return node;
+}
+
+static void build_hpstrie6_node(arena_t *a, hpstrie_builder_t *b,
+                                const rib6_node_t *rib_root, const u8 *path,
+                                int path_len, u32 node_idx, int *err) {
+  if (*err)
+    return;
+
+  u64 vector = 0;
+  u64 leafvec = 0;
+  u8 next_nodes[64][16];
+  u32 next_leaves[64];
+  int next_nodes_count = 0;
+  int next_leaves_count = 0;
+  u32 inherited_val = 0;
+
+  rib6_lpm(rib_root, path, path_len, &inherited_val);
+
+  int i;
+  for (i = 0; i < 64; i++) {
+    u8 sub_path[16];
+    memcpy(sub_path, path, 16);
+
+    int bit_offset = path_len;
+    int j;
+    for (j = 0; j < 6; j++) {
+      if (bit_offset + j < 128) {
+        int byte_idx = (bit_offset + j) >> 3;
+        int bit_idx = (bit_offset + j) & 7;
+        int bit_val = (i >> (5 - j)) & 1;
+        if (bit_val) {
+          sub_path[byte_idx] |= (1 << (7 - bit_idx));
+        } else {
+          sub_path[byte_idx] &= ~(1 << (7 - bit_idx));
+        }
+      }
+    }
+
+    int sub_path_len = (path_len + 6 <= 128) ? (path_len + 6) : 128;
+
+    if (sub_path_len == 128) {
+      u32 val = inherited_val;
+      if (rib6_lpm(rib_root, sub_path, 128, &val)) {
+        leafvec |= (1ULL << i);
+        next_leaves[next_leaves_count++] = val;
+      }
+    } else {
+      int has_desc = rib6_has_descendants(rib_root, sub_path, sub_path_len);
+      if (has_desc) {
+        vector |= (1ULL << i);
+        memcpy(next_nodes[next_nodes_count++], sub_path, 16);
+      } else {
+        u32 val = inherited_val;
+        if (rib6_lpm(rib_root, sub_path, sub_path_len, &val)) {
+          leafvec |= (1ULL << i);
+          next_leaves[next_leaves_count++] = val;
+        }
+      }
+    }
+  }
+
+  u32 base0 = 0;
+  u32 base1 = 0;
+
+  if (next_leaves_count > 0) {
+    base0 = builder_alloc_leaves(a, b, next_leaves_count, err);
+    if (*err)
+      return;
+    if (!POPTRIE_INDEX_ONLY_VAL) {
+      for (i = 0; i < next_leaves_count; i++) {
+        b->leaves[base0 + i] = next_leaves[i];
+      }
+    }
+  }
+
+  if (next_nodes_count > 0) {
+    base1 = builder_alloc_nodes(a, b, next_nodes_count, err);
+    if (*err)
+      return;
+  }
+
+  b->nodes[node_idx].vector = vector;
+  b->nodes[node_idx].leafvec = leafvec;
+  b->nodes[node_idx].base0 = base0;
+  b->nodes[node_idx].base1 = base1;
+
+  for (i = 0; i < next_nodes_count; i++) {
+    const u8 *sub_path = next_nodes[i];
+    int sub_path_len = (path_len + 6 <= 128) ? (path_len + 6) : 128;
+
+    succinct_build_node_t *temp_tree =
+        build_temp_succinct_tree6(a, rib_root, sub_path, sub_path_len, 128);
+    if (!temp_tree) {
+      *err = 1;
+      return;
+    }
+
+    u32 internal_nodes = count_temp_internal_nodes(temp_tree);
+
+    if (internal_nodes <= SUCCINCT_MAX_NODES) {
+      b->nodes[base1 + i].vector = 0;
+      b->nodes[base1 + i].leafvec = 0;
+
+      u32 desc_idx = serialize_succinct_tree(
+          a, &b->succinct_descs, &b->succinct_descs_len, &b->succinct_descs_cap,
+          &b->succinct_leaves, &b->succinct_leaves_len, &b->succinct_leaves_cap,
+          temp_tree);
+
+      if (desc_idx == 0xFFFFFFFF) {
+        *err = 1;
+        free_temp_succinct_tree(a, temp_tree);
+        return;
+      }
+
+      b->nodes[base1 + i].base0 = desc_idx;
+      b->nodes[base1 + i].base1 = 0xFFFFFFFF;
+    } else {
+      build_hpstrie6_node(a, b, rib_root, sub_path, sub_path_len, base1 + i,
+                          err);
+    }
+
+    free_temp_succinct_tree(a, temp_tree);
+  }
+}
+
+hpstrie6_t *hpstrie6_build(arena_t *a, const rib6_node_t *rib_root, int s) {
+  if (s > 24)
+    return NULL; /* Prevent arbitrary unbounded shift causing OOM */
+
+  hpstrie6_t *h = (hpstrie6_t *)arena_alloc(a, sizeof(hpstrie6_t), 8);
+  if (!h)
+    return NULL;
+
+  h->s = s;
+  h->direct = (u32 *)arena_alloc(a, (1ULL << s) * sizeof(u32), 8);
+  if (!h->direct)
+    return NULL;
+
+  hpstrie_builder_t b;
+  b.nodes_cap = 1024;
+  b.nodes = (poptrie_node_t *)arena_alloc(
+      a, sizeof(poptrie_node_t) * b.nodes_cap, POPTRIE_NODE_ALIGN);
+  b.nodes_len = 0;
+
+  b.leaves_len = 0;
+  b.succinct_leaves_len = 0;
+  b.succinct_descs_len = 0;
+
+  if (!POPTRIE_INDEX_ONLY_VAL) {
+    b.leaves_cap = 1024;
+    b.leaves = (poptrie_leaf_t *)arena_alloc(
+        a, sizeof(poptrie_leaf_t) * b.leaves_cap, 8);
+    b.succinct_leaves_cap = 1024;
+    b.succinct_leaves = (poptrie_leaf_t *)arena_alloc(
+        a, sizeof(poptrie_leaf_t) * b.succinct_leaves_cap, 8);
+  } else {
+    b.leaves = NULL;
+    b.leaves_cap = 0;
+    b.succinct_leaves = NULL;
+    b.succinct_leaves_cap = 0;
+  }
+  b.succinct_descs_cap = 256;
+  b.succinct_descs = (succinct_trie_desc_t *)arena_alloc(
+      a, sizeof(succinct_trie_desc_t) * b.succinct_descs_cap,
+      SUCCINCT_DESC_ALIGN);
+
+  if (!b.nodes || (!b.leaves && !POPTRIE_INDEX_ONLY_VAL) ||
+      (!b.succinct_leaves && !POPTRIE_INDEX_ONLY_VAL) || !b.succinct_descs)
+    return NULL;
+
+  int err = 0;
+  u32 i;
+  for (i = 0; i < (1U << s); i++) {
+    u8 path[16];
+    memset(path, 0, 16);
+
+    int bit;
+    for (bit = 0; bit < s; bit++) {
+      int val = (i >> (s - 1 - bit)) & 1;
+      if (val) {
+        path[bit >> 3] |= (1 << (7 - (bit & 7)));
+      }
+    }
+
+    int has_desc = rib6_has_descendants(rib_root, path, s);
+
+    if (has_desc) {
+      succinct_build_node_t *temp_tree =
+          build_temp_succinct_tree6(a, rib_root, path, s, 128);
+      if (!temp_tree)
+        return NULL;
+
+      u32 internal_nodes = count_temp_internal_nodes(temp_tree);
+
+      if (internal_nodes <= SUCCINCT_MAX_NODES) {
+        u32 desc_idx = serialize_succinct_tree(
+            a, &b.succinct_descs, &b.succinct_descs_len, &b.succinct_descs_cap,
+            &b.succinct_leaves, &b.succinct_leaves_len, &b.succinct_leaves_cap,
+            temp_tree);
+        if (desc_idx == 0xFFFFFFFF) {
+          free_temp_succinct_tree(a, temp_tree);
+          return NULL;
+        }
+        h->direct[i] = 0x40000000 | desc_idx;
+      } else {
+        u32 node_idx = builder_alloc_nodes(a, &b, 1, &err);
+        if (err) {
+          free_temp_succinct_tree(a, temp_tree);
+          return NULL;
+        }
+        h->direct[i] = 0x80000000 | node_idx;
+        build_hpstrie6_node(a, &b, rib_root, path, s, node_idx, &err);
+        if (err) {
+          free_temp_succinct_tree(a, temp_tree);
+          return NULL;
+        }
+      }
+
+      free_temp_succinct_tree(a, temp_tree);
+    } else {
+      u32 lpm_val = 0;
+      if (rib6_lpm(rib_root, path, s, &lpm_val)) {
+        if (!POPTRIE_INDEX_ONLY_VAL) {
+          h->direct[i] = lpm_val;
+        } else {
+          u32 leaf_idx = builder_alloc_leaves(a, &b, 1, &err);
+          h->direct[i] = leaf_idx;
+        }
+      } else {
+        h->direct[i] = !POPTRIE_INDEX_ONLY_VAL ? 0 : 0xFFFFFFFF;
+      }
+    }
+  }
+
+  h->nodes = b.nodes;
+  h->nodes_len = b.nodes_len;
+  h->leaves = b.leaves;
+  h->leaves_len = b.leaves_len;
+  h->succinct_descs = b.succinct_descs;
+  h->succinct_descs_len = b.succinct_descs_len;
+  h->succinct_leaves = b.succinct_leaves;
+  h->succinct_leaves_len = b.succinct_leaves_len;
+
+  return h;
+}
+
+poptrie_leaf_t hpstrie6_lookup(const hpstrie6_t *p, const u8 *ip) {
+  u32 dir_idx = (ip[0] << 8) | ip[1];
+  u32 entry;
+  u8 padded_ip[18];
+  int bit_offset;
+
+  if (p->s != 16) {
+    dir_idx = 0;
+    int b;
+    for (b = 0; b < p->s; b++) {
+      int bit = (ip[b >> 3] >> (7 - (b & 7))) & 1;
+      if (bit) {
+        dir_idx |= (1U << (p->s - 1 - b));
+      }
+    }
+  }
+
+  entry = p->direct[dir_idx];
+  memcpy(padded_ip, ip, 16);
+  padded_ip[16] = 0;
+  padded_ip[17] = 0;
+
+  if (POPTRIE_INDEX_ONLY_VAL && entry == 0xFFFFFFFF) {
+    return 0xFFFFFFFF;
+  }
+
+  if (!(entry & 0xC0000000)) {
+    return (poptrie_leaf_t)entry;
+  }
+
+  bit_offset = p->s;
+
+  if (entry & 0x40000000) {
+    u32 desc_idx = entry & 0x3fffffff;
+    u32 succ_idx = succinct_trie6_lookup(p->succinct_descs, p->succinct_leaves,
+                                         desc_idx, padded_ip, bit_offset);
+    return !POPTRIE_INDEX_ONLY_VAL
+               ? succ_idx
+               : ((succ_idx == 0xFFFFFFFF) ? 0xFFFFFFFF
+                                           : (p->leaves_len + succ_idx));
+  }
+
+  u32 node_idx = entry & 0x3fffffff;
+
+  while (1) {
+    const poptrie_node_t *node = &p->nodes[node_idx];
+
+    if (node->vector == 0 && node->leafvec == 0 && node->base1 == 0xFFFFFFFF) {
+      u32 desc_idx = node->base0;
+      u32 succ_idx =
+          succinct_trie6_lookup(p->succinct_descs, p->succinct_leaves, desc_idx,
+                                padded_ip, bit_offset);
+      return !POPTRIE_INDEX_ONLY_VAL
+                 ? succ_idx
+                 : ((succ_idx == 0xFFFFFFFF) ? 0xFFFFFFFF
+                                             : (p->leaves_len + succ_idx));
+    }
+
+    int byte_idx = bit_offset >> 3;
+    int bit_idx = bit_offset & 7;
+    u32 val = (padded_ip[byte_idx] << 8) | padded_ip[byte_idx + 1];
+    u32 chunk = (val >> (10 - bit_idx)) & 0x3f;
+    bit_offset += 6;
+    u64 bit = 1ULL << chunk;
+
+    if (node->vector & bit) {
+      u32 offset = __builtin_popcountll(node->vector & (bit - 1));
+      node_idx = node->base1 + offset;
+    } else if (node->leafvec & bit) {
+      u32 offset = __builtin_popcountll(node->leafvec & (bit - 1));
+      return !POPTRIE_INDEX_ONLY_VAL ? p->leaves[node->base0 + offset]
+                                     : (node->base0 + offset);
+    } else {
+      return !POPTRIE_INDEX_ONLY_VAL ? 0 : 0xFFFFFFFF;
+    }
+  }
+}
