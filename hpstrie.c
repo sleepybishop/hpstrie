@@ -84,10 +84,14 @@ static succinct_build_node_t *temp_node_new(arena_t *a) {
 /* Helper to build temporary succinct trees */
 static succinct_build_node_t *
 build_temp_succinct_tree4(arena_t *a, const rib4_node_t *rib_root, u32 path,
-                          int path_len, int max_depth) {
+                          int path_len, int max_depth, u32 *node_count) {
+  if (*node_count > SUCCINCT_MAX_NODES) {
+    return NULL;
+  }
   succinct_build_node_t *node = temp_node_new(a);
   if (!node)
     return NULL;
+  (*node_count)++;
 
   if (path_len == max_depth) {
     node->is_leaf = 1;
@@ -113,10 +117,11 @@ build_temp_succinct_tree4(arena_t *a, const rib4_node_t *rib_root, u32 path,
   }
 
   node->is_leaf = 0;
-  node->left =
-      build_temp_succinct_tree4(a, rib_root, path, path_len + 1, max_depth);
-  node->right = build_temp_succinct_tree4(
-      a, rib_root, path | (1U << (31 - path_len)), path_len + 1, max_depth);
+  node->left = build_temp_succinct_tree4(a, rib_root, path, path_len + 1,
+                                         max_depth, node_count);
+  node->right =
+      build_temp_succinct_tree4(a, rib_root, path | (1U << (31 - path_len)),
+                                path_len + 1, max_depth, node_count);
 
   if (!node->left || !node->right) {
     free_temp_succinct_tree(a, node);
@@ -206,20 +211,21 @@ static void build_hpstrie4_node(arena_t *a, hpstrie_builder_t *b,
     u32 sub_path = next_nodes[i];
     int sub_path_len = path_len + 6;
 
-    /* Build a temporary succinct tree to check its size */
-    succinct_build_node_t *temp_tree =
-        build_temp_succinct_tree4(a, rib_root, sub_path, sub_path_len, 32);
-    if (!temp_tree) {
+    u32 node_count = 0;
+    succinct_build_node_t *temp_tree = build_temp_succinct_tree4(
+        a, rib_root, sub_path, sub_path_len, 32, &node_count);
+    if (!temp_tree && node_count <= SUCCINCT_MAX_NODES) {
       *err = 1;
       return;
     }
 
-    u32 internal_nodes = count_temp_internal_nodes(temp_tree);
+    u32 internal_nodes =
+        temp_tree ? count_temp_internal_nodes(temp_tree) : 0xFFFFFFFF;
 
     /* Hybrid threshold: if the subtree has <= 62 internal nodes, make it
      * succinct
      */
-    if (internal_nodes <= SUCCINCT_MAX_NODES) {
+    if (temp_tree && internal_nodes <= SUCCINCT_MAX_NODES) {
       /* Mark this slot in the poptrie node as empty, but point base0 to the
        * succinct descriptor */
       b->nodes[base1 + i].vector = 0;
@@ -299,14 +305,16 @@ hpstrie4_t *hpstrie4_build(arena_t *a, const rib4_node_t *rib_root, int s) {
     int has_desc = rib4_has_descendants(rib_root, path, s);
 
     if (has_desc) {
+      u32 node_count = 0;
       succinct_build_node_t *temp_tree =
-          build_temp_succinct_tree4(a, rib_root, path, s, 32);
-      if (!temp_tree)
+          build_temp_succinct_tree4(a, rib_root, path, s, 32, &node_count);
+      if (!temp_tree && node_count <= SUCCINCT_MAX_NODES)
         return NULL;
 
-      u32 internal_nodes = count_temp_internal_nodes(temp_tree);
+      u32 internal_nodes =
+          temp_tree ? count_temp_internal_nodes(temp_tree) : 0xFFFFFFFF;
 
-      if (internal_nodes <= SUCCINCT_MAX_NODES) {
+      if (temp_tree && internal_nodes <= SUCCINCT_MAX_NODES) {
         u32 desc_idx = serialize_succinct_tree(
             a, &b.succinct_descs, &b.succinct_descs_len, &b.succinct_descs_cap,
             &b.succinct_leaves, &b.succinct_leaves_len, &b.succinct_leaves_cap,
@@ -424,10 +432,15 @@ poptrie_leaf_t hpstrie4_lookup(const hpstrie4_t *p, u32 addr) {
 
 static succinct_build_node_t *
 build_temp_succinct_tree6(arena_t *a, const rib6_node_t *rib_root,
-                          const u8 *path, int path_len, int max_depth) {
+                          const u8 *path, int path_len, int max_depth,
+                          u32 *node_count) {
+  if (*node_count > SUCCINCT_MAX_NODES) {
+    return NULL;
+  }
   succinct_build_node_t *node = temp_node_new(a);
   if (!node)
     return NULL;
+  (*node_count)++;
 
   if (path_len == max_depth) {
     node->is_leaf = 1;
@@ -466,9 +479,9 @@ build_temp_succinct_tree6(arena_t *a, const rib6_node_t *rib_root,
   path_right[byte_idx] |= (1 << (7 - bit_idx));
 
   node->left = build_temp_succinct_tree6(a, rib_root, path_left, path_len + 1,
-                                         max_depth);
+                                         max_depth, node_count);
   node->right = build_temp_succinct_tree6(a, rib_root, path_right, path_len + 1,
-                                          max_depth);
+                                          max_depth, node_count);
 
   if (!node->left || !node->right) {
     free_temp_succinct_tree(a, node);
@@ -566,16 +579,18 @@ static void build_hpstrie6_node(arena_t *a, hpstrie_builder_t *b,
     const u8 *sub_path = next_nodes[i];
     int sub_path_len = (path_len + 6 <= 128) ? (path_len + 6) : 128;
 
-    succinct_build_node_t *temp_tree =
-        build_temp_succinct_tree6(a, rib_root, sub_path, sub_path_len, 128);
-    if (!temp_tree) {
+    u32 node_count = 0;
+    succinct_build_node_t *temp_tree = build_temp_succinct_tree6(
+        a, rib_root, sub_path, sub_path_len, 128, &node_count);
+    if (!temp_tree && node_count <= SUCCINCT_MAX_NODES) {
       *err = 1;
       return;
     }
 
-    u32 internal_nodes = count_temp_internal_nodes(temp_tree);
+    u32 internal_nodes =
+        temp_tree ? count_temp_internal_nodes(temp_tree) : 0xFFFFFFFF;
 
-    if (internal_nodes <= SUCCINCT_MAX_NODES) {
+    if (temp_tree && internal_nodes <= SUCCINCT_MAX_NODES) {
       b->nodes[base1 + i].vector = 0;
       b->nodes[base1 + i].leafvec = 0;
 
@@ -663,14 +678,16 @@ hpstrie6_t *hpstrie6_build(arena_t *a, const rib6_node_t *rib_root, int s) {
     int has_desc = rib6_has_descendants(rib_root, path, s);
 
     if (has_desc) {
+      u32 node_count = 0;
       succinct_build_node_t *temp_tree =
-          build_temp_succinct_tree6(a, rib_root, path, s, 128);
-      if (!temp_tree)
+          build_temp_succinct_tree6(a, rib_root, path, s, 128, &node_count);
+      if (!temp_tree && node_count <= SUCCINCT_MAX_NODES)
         return NULL;
 
-      u32 internal_nodes = count_temp_internal_nodes(temp_tree);
+      u32 internal_nodes =
+          temp_tree ? count_temp_internal_nodes(temp_tree) : 0xFFFFFFFF;
 
-      if (internal_nodes <= SUCCINCT_MAX_NODES) {
+      if (temp_tree && internal_nodes <= SUCCINCT_MAX_NODES) {
         u32 desc_idx = serialize_succinct_tree(
             a, &b.succinct_descs, &b.succinct_descs_len, &b.succinct_descs_cap,
             &b.succinct_leaves, &b.succinct_leaves_len, &b.succinct_leaves_cap,
