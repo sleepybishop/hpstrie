@@ -1,7 +1,7 @@
 # Compiled binaries
 test_poptrie
 test_cpp
-
+gtt
 
 # Object files
 *.o
@@ -10,3 +10,10 @@ t/util/*.o
 # Documentation (ignored as requested)
 docs/
 deps/
+
+# Temporary test tool and data files
+gtt.c
+prepare_data.py
+*.bin
+*.txt
+*.gz
