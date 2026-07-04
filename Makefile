@@ -20,6 +20,12 @@ sparse_louds.o: sparse_louds.c sparse_louds.h
 hpstrie.o: hpstrie.c hpstrie.h poptrie.h sparse_louds.h
 	$(CC) $(CFLAGS) -c hpstrie.c -o hpstrie.o
 
+range_array.o: range_array.c range_array.h poptrie.h
+	$(CC) $(CFLAGS) -c range_array.c -o range_array.o
+
+gtt: gtt.c range_array.o poptrie.o
+	$(CC) $(CFLAGS) gtt.c range_array.o poptrie.o -o gtt $(LDFLAGS) -lrt
+
 test_poptrie: t/util/test_poptrie.o poptrie.o sparse_louds.o hpstrie.o
 	$(CC) $(CFLAGS) t/util/test_poptrie.o poptrie.o sparse_louds.o hpstrie.o -o test_poptrie $(LDFLAGS)
 
