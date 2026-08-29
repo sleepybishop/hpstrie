@@ -20,9 +20,9 @@ The codebase is split into four modules:
 1. **`poptrie`** ([poptrie.h](poptrie.h) / [poptrie.c](poptrie.c))
    - A pure, standard Poptrie library (6-bit stride, 64-way compression, direct pointing table).
 2. **`sparse_louds`** ([sparse_louds.h](sparse_louds.h) / [sparse_louds.c](sparse_louds.c))
-   - A standalone bit-parallel LOUDS-Sparse succinct trie module. It uses bounded-depth traversal and constant-time `popcnt` rank operations. The default cache-aligned 64-bit descriptor is 64 bytes; `POPTRIE_NO_PADDING` reduces it to 40 bytes.
+   - A standalone bit-parallel LOUDS-Sparse succinct trie module. It uses bounded-depth traversal and constant-time `popcnt` rank operations. The default compact 64-bit descriptor is 40 bytes; omit `POPTRIE_SUCCINCT_COMPACT` to use cache-aligned 64-byte descriptors.
 3. **`hpstrie`** ([hpstrie.h](hpstrie.h) / [hpstrie.c](hpstrie.c))
-   - The hybrid trie coordinator. It analyzes subtree density during the build phase and compiles sparse subtrees into succinct LOUDS-sparse tries, delegating lookups to the appropriate backend.
+   - The hybrid trie coordinator. It analyzes subtree size and expected traversal cost during the build phase and compiles suitable sparse subtrees into succinct LOUDS-sparse tries, delegating lookups to the appropriate backend. `HPSTRIE_SUCCINCT_MAX_EXPECTED_STEPS_X256` tunes the shape-aware cutoff (default: `768`, or three expected bit steps; `0` disables the cutoff).
 4. **`range_array`** ([range_array.h](range_array.h) / [range_array.c](range_array.c))
    - An alternative process-global range index. Compilation replaces the previous index for that address family and reports allocation/value-table failures. This module is not safe for concurrent mutation.
 

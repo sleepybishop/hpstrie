@@ -1,11 +1,11 @@
 # Makefile for Poptrie library and tests
 
 CC = gcc
-CFLAGS = -O3 -march=native -Wall -Wextra -g -I. -DPOPTRIE_SUCCINCT_64
+CFLAGS = -O3 -march=native -Wall -Wextra -g -I. -DPOPTRIE_SUCCINCT_64 -DPOPTRIE_SUCCINCT_COMPACT
 LDFLAGS =
 
 CXX = g++
-CXXFLAGS = -O3 -march=native -Wall -Wextra -g -I. -DPOPTRIE_SUCCINCT_64
+CXXFLAGS = -O3 -march=native -Wall -Wextra -g -I. -DPOPTRIE_SUCCINCT_64 -DPOPTRIE_SUCCINCT_COMPACT
 
 # Targets
 
