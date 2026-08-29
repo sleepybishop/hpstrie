@@ -17,6 +17,14 @@
 #error "HPSTRIE_SUCCINCT_THRESHOLD must be between 1 and SUCCINCT_MAX_NODES"
 #endif
 
+/* Optional shape-aware cutoff. This is the maximum expected number of
+ * bitwise succinct steps under a uniform key distribution, scaled by 256.
+ * Zero keeps every subtree that satisfies the node threshold. Three expected
+ * steps is a balanced default for scalar lookup throughput and footprint. */
+#ifndef HPSTRIE_SUCCINCT_MAX_EXPECTED_STEPS_X256
+#define HPSTRIE_SUCCINCT_MAX_EXPECTED_STEPS_X256 768
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

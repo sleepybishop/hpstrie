@@ -110,10 +110,7 @@ u32 serialize_succinct_tree(arena_t *a, succinct_trie_desc_t **descs,
   if (temp_root->is_leaf) {
     if (!temp_root->has_value)
       return desc_idx;
-    desc->has_left = 1;
-    desc->has_right = 1;
-    desc->left_is_leaf = 1;
-    desc->right_is_leaf = 1;
+    desc->leaf_slots[0] = 3;
     u32 leaf_idx =
         alloc_succinct_leaves(a, leaves, leaves_len, leaves_cap, 2, &err);
     if (err)
@@ -136,29 +133,36 @@ u32 serialize_succinct_tree(arena_t *a, succinct_trie_desc_t **descs,
   while (head < tail) {
     succinct_build_node_t *curr = queue[head++];
 
+    u32 left_slot = (u32)node_idx << 1;
+    u32 right_slot = left_slot + 1;
+
     if (curr->left && (!curr->left->is_leaf || curr->left->has_value)) {
-      desc->has_left |= ((bm_t)1 << node_idx);
       if (curr->left->is_leaf) {
-        desc->left_is_leaf |= ((bm_t)1 << node_idx);
+        desc->leaf_slots[left_slot / SUCCINCT_BM_BITS] |=
+            (bm_t)1 << (left_slot % SUCCINCT_BM_BITS);
         u32 leaf_idx =
             alloc_succinct_leaves(a, leaves, leaves_len, leaves_cap, 1, &err);
         if (err)
           return 0xFFFFFFFF;
         (*leaves)[leaf_idx] = curr->left->value;
       } else {
+        desc->internal_slots[left_slot / SUCCINCT_BM_BITS] |=
+            (bm_t)1 << (left_slot % SUCCINCT_BM_BITS);
         queue[tail++] = curr->left;
       }
     }
     if (curr->right && (!curr->right->is_leaf || curr->right->has_value)) {
-      desc->has_right |= ((bm_t)1 << node_idx);
       if (curr->right->is_leaf) {
-        desc->right_is_leaf |= ((bm_t)1 << node_idx);
+        desc->leaf_slots[right_slot / SUCCINCT_BM_BITS] |=
+            (bm_t)1 << (right_slot % SUCCINCT_BM_BITS);
         u32 leaf_idx =
             alloc_succinct_leaves(a, leaves, leaves_len, leaves_cap, 1, &err);
         if (err)
           return 0xFFFFFFFF;
         (*leaves)[leaf_idx] = curr->right->value;
       } else {
+        desc->internal_slots[right_slot / SUCCINCT_BM_BITS] |=
+            (bm_t)1 << (right_slot % SUCCINCT_BM_BITS);
         queue[tail++] = curr->right;
       }
     }
@@ -174,55 +178,7 @@ int succinct_trie4_lookup_ex(const succinct_trie_desc_t *descs,
                              u32 *value) {
   if (!descs || !value || (!leaves && !POPTRIE_INDEX_ONLY_VAL))
     return 0;
-  const succinct_trie_desc_t *desc = &descs[desc_idx];
-  u32 curr = 0;
-
-  while (1) {
-    u8 bit = (u8)(addr >> 31);
-    addr <<= 1;
-
-    bm_t bit_mask = (bm_t)1 << curr;
-
-    if (bit == 0) {
-      if (!(desc->has_left & bit_mask))
-        return 0;
-      bm_t mask = bit_mask - 1;
-      u32 num_leaves_before = BM_POPCNT(desc->left_is_leaf & mask) +
-                              BM_POPCNT(desc->right_is_leaf & mask);
-      if (desc->left_is_leaf & bit_mask) {
-        u32 leaf_idx = desc->leaf_start + num_leaves_before;
-        *value = !POPTRIE_INDEX_ONLY_VAL ? leaves[leaf_idx] : leaf_idx;
-        return 1;
-      } else {
-        bm_t left_internal = desc->has_left & ~desc->left_is_leaf;
-        bm_t right_internal = desc->has_right & ~desc->right_is_leaf;
-        u32 num_internal_before =
-            BM_POPCNT(left_internal & mask) + BM_POPCNT(right_internal & mask);
-        curr = 1 + num_internal_before;
-      }
-    } else {
-      if (!(desc->has_right & bit_mask))
-        return 0;
-      bm_t mask = bit_mask - 1;
-      u32 num_leaves_before = BM_POPCNT(desc->left_is_leaf & mask) +
-                              BM_POPCNT(desc->right_is_leaf & mask);
-      if (desc->right_is_leaf & bit_mask) {
-        u32 leaf_offset =
-            num_leaves_before + ((desc->left_is_leaf & bit_mask) ? 1 : 0);
-        u32 leaf_idx = desc->leaf_start + leaf_offset;
-        *value = !POPTRIE_INDEX_ONLY_VAL ? leaves[leaf_idx] : leaf_idx;
-        return 1;
-      } else {
-        bm_t left_internal = desc->has_left & ~desc->left_is_leaf;
-        bm_t right_internal = desc->has_right & ~desc->right_is_leaf;
-        u32 num_internal_before =
-            BM_POPCNT(left_internal & mask) + BM_POPCNT(right_internal & mask);
-        u32 internal_offset =
-            num_internal_before + ((left_internal & bit_mask) ? 1 : 0);
-        curr = 1 + internal_offset;
-      }
-    }
-  }
+  return succinct_trie4_lookup_fast(descs, leaves, desc_idx, addr, value);
 }
 
 u32 succinct_trie4_lookup(const succinct_trie_desc_t *descs, const u32 *leaves,
@@ -234,67 +190,20 @@ u32 succinct_trie4_lookup(const succinct_trie_desc_t *descs, const u32 *leaves,
 }
 
 int succinct_trie6_lookup_ex(const succinct_trie_desc_t *descs,
-                             const u32 *leaves, u32 desc_idx,
-                             const u8 *padded_ip, int bit_offset, u32 *value) {
-  if (!descs || !padded_ip || !value || bit_offset < 0 || bit_offset > 128 ||
+                             const u32 *leaves, u32 desc_idx, const u8 *ip,
+                             int bit_offset, u32 *value) {
+  if (!descs || !ip || !value || bit_offset < 0 || bit_offset >= 128 ||
       (!leaves && !POPTRIE_INDEX_ONLY_VAL))
     return 0;
-  const succinct_trie_desc_t *desc = &descs[desc_idx];
-  u32 curr = 0;
-
-  while (1) {
-    u8 bit = (padded_ip[bit_offset >> 3] >> (7 - (bit_offset & 7))) & 1;
-    bit_offset++;
-
-    bm_t bit_mask = (bm_t)1 << curr;
-
-    if (bit == 0) {
-      if (!(desc->has_left & bit_mask))
-        return 0;
-      bm_t mask = bit_mask - 1;
-      u32 num_leaves_before = BM_POPCNT(desc->left_is_leaf & mask) +
-                              BM_POPCNT(desc->right_is_leaf & mask);
-      if (desc->left_is_leaf & bit_mask) {
-        u32 leaf_idx = desc->leaf_start + num_leaves_before;
-        *value = !POPTRIE_INDEX_ONLY_VAL ? leaves[leaf_idx] : leaf_idx;
-        return 1;
-      } else {
-        bm_t left_internal = desc->has_left & ~desc->left_is_leaf;
-        bm_t right_internal = desc->has_right & ~desc->right_is_leaf;
-        u32 num_internal_before =
-            BM_POPCNT(left_internal & mask) + BM_POPCNT(right_internal & mask);
-        curr = 1 + num_internal_before;
-      }
-    } else {
-      if (!(desc->has_right & bit_mask))
-        return 0;
-      bm_t mask = bit_mask - 1;
-      u32 num_leaves_before = BM_POPCNT(desc->left_is_leaf & mask) +
-                              BM_POPCNT(desc->right_is_leaf & mask);
-      if (desc->right_is_leaf & bit_mask) {
-        u32 leaf_offset =
-            num_leaves_before + ((desc->left_is_leaf & bit_mask) ? 1 : 0);
-        u32 leaf_idx = desc->leaf_start + leaf_offset;
-        *value = !POPTRIE_INDEX_ONLY_VAL ? leaves[leaf_idx] : leaf_idx;
-        return 1;
-      } else {
-        bm_t left_internal = desc->has_left & ~desc->left_is_leaf;
-        bm_t right_internal = desc->has_right & ~desc->right_is_leaf;
-        u32 num_internal_before =
-            BM_POPCNT(left_internal & mask) + BM_POPCNT(right_internal & mask);
-        u32 internal_offset =
-            num_internal_before + ((left_internal & bit_mask) ? 1 : 0);
-        curr = 1 + internal_offset;
-      }
-    }
-  }
+  return succinct_trie6_lookup_fast(descs, leaves, desc_idx, ip,
+                                    (u32)bit_offset, value);
 }
 
 u32 succinct_trie6_lookup(const succinct_trie_desc_t *descs, const u32 *leaves,
-                          u32 desc_idx, const u8 *padded_ip, int bit_offset) {
+                          u32 desc_idx, const u8 *ip, int bit_offset) {
   u32 value;
-  return succinct_trie6_lookup_ex(descs, leaves, desc_idx, padded_ip,
-                                  bit_offset, &value)
+  return succinct_trie6_lookup_ex(descs, leaves, desc_idx, ip, bit_offset,
+                                  &value)
              ? value
              : SUCCINCT_NO_MATCH;
 }
