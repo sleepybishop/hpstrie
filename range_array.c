@@ -95,7 +95,7 @@ static int emit_range6_with_depth(const uint8_t *prefix, uint8_t depth,
   for (int d = depth; d < 128; d++) {
     uint8_t byte_idx = (uint8_t)(d >> 3);
     uint8_t bit_idx = 7 - (d & 7);
-    clean_ip[byte_idx] &= (uint8_t)~(1U << bit_idx);
+    clean_ip[byte_idx] &= (uint8_t)(~(1U << bit_idx));
   }
   return emit_range6(clean_ip, value_id);
 }

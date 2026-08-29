@@ -527,7 +527,7 @@ build_temp_succinct_tree6(temp_tree_pool_t *pool, const rib6_node_t *rib_root,
   int byte_idx = path_len >> 3;
   int bit_idx = path_len & 7;
 
-  path_left[byte_idx] &= (u8) ~(1U << (7 - bit_idx));
+  path_left[byte_idx] &= (u8)(~(1U << (7 - bit_idx)));
   path_right[byte_idx] |= (1 << (7 - bit_idx));
 
   node->left = build_temp_succinct_tree6(pool, rib_root, path_left,
@@ -572,7 +572,7 @@ static void build_hpstrie6_node(arena_t *a, hpstrie_builder_t *b,
         if (bit_val) {
           sub_path[byte_idx] |= (1 << (7 - bit_idx));
         } else {
-          sub_path[byte_idx] &= (u8) ~(1U << (7 - bit_idx));
+          sub_path[byte_idx] &= (u8)(~(1U << (7 - bit_idx)));
         }
       }
     }

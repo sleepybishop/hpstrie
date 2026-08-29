@@ -505,7 +505,7 @@ static int run_benchmarks(void) {
     return -1;
   }
   for (i = 0; i < (int)pop4->leaves_len; i++)
-    pop4_val[i] = i + 5;
+    pop4_val[i] = (u32)(i + 5);
   u32 *hps4_val =
       malloc(sizeof(u32) * (hps4->leaves_len + hps4->succinct_leaves_len));
   if (!hps4_val) {
@@ -515,7 +515,7 @@ static int run_benchmarks(void) {
     return -1;
   }
   for (i = 0; i < (int)(hps4->leaves_len + hps4->succinct_leaves_len); i++)
-    hps4_val[i] = i + 5;
+    hps4_val[i] = (u32)(i + 5);
 #endif
 
   /* Benchmark Pure Poptrie */
@@ -690,7 +690,7 @@ static int run_dbip_benchmark(const char *filepath) {
     return -1;
   }
   for (i = 0; i < (int)pop->leaves_len; i++)
-    pop_val[i] = i + 5;
+    pop_val[i] = (u32)(i + 5);
   u32 *hps_val =
       malloc(sizeof(u32) * (hps->leaves_len + hps->succinct_leaves_len));
   if (!hps_val) {
@@ -700,7 +700,7 @@ static int run_dbip_benchmark(const char *filepath) {
     return -1;
   }
   for (i = 0; i < (int)(hps->leaves_len + hps->succinct_leaves_len); i++)
-    hps_val[i] = i + 5;
+    hps_val[i] = (u32)(i + 5);
 #endif
 
   printf("Performing %d lookups on Pure Poptrie...\n", num_lookups);

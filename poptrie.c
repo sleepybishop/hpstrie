@@ -598,7 +598,7 @@ static void build_poptrie6_node(arena_t *a, poptrie_builder_t *b,
         if (bit_val) {
           sub_path[byte_idx] |= (1 << (7 - bit_idx));
         } else {
-          sub_path[byte_idx] &= (u8) ~(1U << (7 - bit_idx));
+          sub_path[byte_idx] &= (u8)(~(1U << (7 - bit_idx)));
         }
       }
     }
