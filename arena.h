@@ -44,19 +44,23 @@ static inline void arena_default_free(void *ptr, size_t size, void *user_data) {
   free(ptr);
 }
 
-/* Initialize the arena. If alloc_fn is NULL, standard malloc/free are used. */
+/* Initialize the arena. Custom allocation requires a matching alloc/free pair;
+ * otherwise the standard malloc/free pair is used. */
 static inline void arena_init(arena_t *a, arena_alloc_fn alloc_fn,
                               arena_free_fn free_fn, void *user_data,
                               size_t default_page_size) {
-  a->alloc_fn = alloc_fn ? alloc_fn : arena_default_alloc;
-  a->free_fn = free_fn ? free_fn : arena_default_free;
-  a->user_data = user_data;
+  int use_custom = alloc_fn != NULL && free_fn != NULL;
+  a->alloc_fn = use_custom ? alloc_fn : arena_default_alloc;
+  a->free_fn = use_custom ? free_fn : arena_default_free;
+  a->user_data = use_custom ? user_data : NULL;
   a->blocks = NULL;
   a->default_page_size = default_page_size ? default_page_size : 4096;
 }
 
 /* Free all blocks in the arena */
 static inline void arena_destroy(arena_t *a) {
+  if (!a)
+    return;
   arena_block_t *curr = a->blocks;
   while (curr) {
     arena_block_t *next = curr->next;
@@ -68,7 +72,7 @@ static inline void arena_destroy(arena_t *a) {
 
 /* Reset the arena, keeping the first block to avoid re-allocation overhead */
 static inline void arena_reset(arena_t *a) {
-  if (!a->blocks)
+  if (!a || !a->blocks)
     return;
 
   arena_block_t *first = a->blocks;
@@ -84,6 +88,9 @@ static inline void arena_reset(arena_t *a) {
 
 /* Allocate aligned memory from the arena */
 static inline void *arena_alloc(arena_t *a, size_t size, size_t align) {
+  if (!a || align == 0)
+    return NULL;
+
   arena_block_t *block = a->blocks;
   size_t padding = 0;
 
@@ -102,8 +109,17 @@ static inline void *arena_alloc(arena_t *a, size_t size, size_t align) {
   }
 
   /* Allocate a new block */
-  size_t block_data_size =
-      size > a->default_page_size ? size : a->default_page_size;
+  /* The payload may need to move forward by align - 1 bytes. Reserve that
+   * slack in the block rather than advancing the returned pointer beyond the
+   * allocation. */
+  if (size > SIZE_MAX - (align - 1))
+    return NULL;
+  size_t required_size = size + (align - 1);
+  size_t block_data_size = required_size > a->default_page_size
+                               ? required_size
+                               : a->default_page_size;
+  if (block_data_size > SIZE_MAX - sizeof(arena_block_t))
+    return NULL;
   size_t total_size = sizeof(arena_block_t) + block_data_size;
   arena_block_t *new_block =
       (arena_block_t *)a->alloc_fn(total_size, a->user_data);
@@ -127,6 +143,8 @@ static inline void *arena_alloc(arena_t *a, size_t size, size_t align) {
 /* Reallocate memory in the arena, optimizing in-place growth if possible */
 static inline void *arena_realloc(arena_t *a, void *ptr, size_t old_size,
                                   size_t new_size, size_t align) {
+  if (!a || align == 0)
+    return NULL;
   if (!ptr) {
     return arena_alloc(a, new_size, align);
   }
@@ -138,12 +156,14 @@ static inline void *arena_realloc(arena_t *a, void *ptr, size_t old_size,
     /* Check if ptr is the most recent allocation in the current block */
     if (ptr_val >= block_start && ptr_val < block_start + block->capacity) {
       if (ptr_val + old_size == block_start + block->offset) {
+        if (new_size <= old_size) {
+          block->offset -= old_size - new_size;
+          return ptr;
+        }
         size_t diff = new_size - old_size;
-        if (block->offset + diff <= block->capacity) {
+        if (diff <= block->capacity - block->offset) {
           block->offset += diff;
-          if (new_size > old_size) {
-            memset((void *)(ptr_val + old_size), 0, diff);
-          }
+          memset((void *)(ptr_val + old_size), 0, diff);
           return ptr;
         }
       }
