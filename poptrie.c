@@ -21,14 +21,26 @@ static u32 builder_alloc_nodes(arena_t *a, poptrie_builder_t *b, u32 count,
                                int *err) {
   if (*err)
     return 0;
+  if (count > POPTRIE_DIRECT_INDEX_MASK - b->nodes_len) {
+    *err = 1;
+    return 0;
+  }
   if (b->nodes_len + count > b->nodes_cap) {
-    u32 new_cap = b->nodes_cap * 2;
+    u32 new_cap = b->nodes_cap <= POPTRIE_DIRECT_INDEX_MASK / 2
+                      ? b->nodes_cap * 2
+                      : POPTRIE_DIRECT_INDEX_MASK;
     if (new_cap < b->nodes_len + count) {
       new_cap = b->nodes_len + count;
     }
+    size_t new_bytes;
+    if (__builtin_mul_overflow((size_t)new_cap, sizeof(poptrie_node_t),
+                               &new_bytes)) {
+      *err = 1;
+      return 0;
+    }
     poptrie_node_t *new_nodes = (poptrie_node_t *)arena_realloc(
-        a, b->nodes, sizeof(poptrie_node_t) * b->nodes_cap,
-        sizeof(poptrie_node_t) * new_cap, POPTRIE_NODE_ALIGN);
+        a, b->nodes, sizeof(poptrie_node_t) * b->nodes_cap, new_bytes,
+        POPTRIE_NODE_ALIGN);
     if (!new_nodes) {
       *err = 1;
       return 0;
@@ -46,14 +58,25 @@ static u32 builder_alloc_leaves(arena_t *a, poptrie_builder_t *b, u32 count,
                                 int *err) {
   if (*err)
     return 0;
-  if (!POPTRIE_INDEX_ONLY_VAL && b->leaves_len + count > b->leaves_cap) {
-    u32 new_cap = b->leaves_cap * 2;
+  if (count > POPTRIE_DIRECT_INDEX_MASK - b->leaves_len) {
+    *err = 1;
+    return 0;
+  }
+  if (b->leaves_len + count > b->leaves_cap) {
+    u32 new_cap = b->leaves_cap <= POPTRIE_DIRECT_INDEX_MASK / 2
+                      ? b->leaves_cap * 2
+                      : POPTRIE_DIRECT_INDEX_MASK;
     if (new_cap < b->leaves_len + count) {
       new_cap = b->leaves_len + count;
     }
+    size_t new_bytes;
+    if (__builtin_mul_overflow((size_t)new_cap, sizeof(poptrie_leaf_t),
+                               &new_bytes)) {
+      *err = 1;
+      return 0;
+    }
     poptrie_leaf_t *new_leaves = (poptrie_leaf_t *)arena_realloc(
-        a, b->leaves, sizeof(poptrie_leaf_t) * b->leaves_cap,
-        sizeof(poptrie_leaf_t) * new_cap, 8);
+        a, b->leaves, sizeof(poptrie_leaf_t) * b->leaves_cap, new_bytes, 8);
     if (!new_leaves) {
       *err = 1;
       return 0;
@@ -75,6 +98,8 @@ rib4_node_t *rib4_new(arena_t *a) {
 }
 
 int rib4_insert(arena_t *a, rib4_node_t **root, u32 prefix, u8 len, u32 value) {
+  if (!a || !root || len > 32)
+    return -1;
   rib4_node_t **curr = root;
   u8 i;
   for (i = 0; i < len; i++) {
@@ -82,7 +107,7 @@ int rib4_insert(arena_t *a, rib4_node_t **root, u32 prefix, u8 len, u32 value) {
       *curr = rib4_new(a);
       if (!*curr)
         return -1;
-      (*curr)->prefix = prefix & (0xFFFFFFFF << (32 - i));
+      (*curr)->prefix = i == 0 ? 0 : prefix & (0xFFFFFFFFU << (32 - i));
       (*curr)->len = i;
     }
     if ((prefix >> (31 - i)) & 1) {
@@ -95,7 +120,7 @@ int rib4_insert(arena_t *a, rib4_node_t **root, u32 prefix, u8 len, u32 value) {
     *curr = rib4_new(a);
     if (!*curr)
       return -1;
-    (*curr)->prefix = prefix;
+    (*curr)->prefix = len == 0 ? 0 : prefix & (0xFFFFFFFFU << (32 - len));
     (*curr)->len = len;
   }
   (*curr)->has_value = 1;
@@ -104,13 +129,15 @@ int rib4_insert(arena_t *a, rib4_node_t **root, u32 prefix, u8 len, u32 value) {
 }
 
 int rib4_delete(rib4_node_t **node, u32 prefix, u8 len) {
-  if (!*node)
+  if (!node || len > 32 || !*node || (*node)->len > len)
     return -1;
 
   if ((*node)->len == len) {
     if (!(*node)->has_value)
       return -1;
     (*node)->has_value = 0;
+    if (!(*node)->left && !(*node)->right)
+      *node = NULL;
     return 0;
   }
 
@@ -121,10 +148,14 @@ int rib4_delete(rib4_node_t **node, u32 prefix, u8 len) {
   } else {
     ret = rib4_delete(&((*node)->left), prefix, len);
   }
+  if (ret == 0 && !(*node)->has_value && !(*node)->left && !(*node)->right)
+    *node = NULL;
   return ret;
 }
 
 int rib4_lpm(const rib4_node_t *root, u32 addr, u8 max_len, u32 *val) {
+  if (max_len > 32 || !val)
+    return 0;
   const rib4_node_t *curr = root;
   int found = 0;
   while (curr && curr->len <= max_len) {
@@ -144,6 +175,8 @@ int rib4_lpm(const rib4_node_t *root, u32 addr, u8 max_len, u32 *val) {
 }
 
 int rib4_has_descendants(const rib4_node_t *root, u32 addr, u8 len) {
+  if (len > 32)
+    return 0;
   const rib4_node_t *curr = root;
   while (curr && curr->len < len) {
     if ((addr >> (31 - curr->len)) & 1) {
@@ -156,6 +189,8 @@ int rib4_has_descendants(const rib4_node_t *root, u32 addr, u8 len) {
 }
 
 rib4_node_t *rib4_find_node(const rib4_node_t *root, u32 addr, u8 len) {
+  if (len > 32)
+    return NULL;
   const rib4_node_t *curr = root;
   while (curr && curr->len < len) {
     if ((addr >> (31 - curr->len)) & 1) {
@@ -184,6 +219,8 @@ rib6_node_t *rib6_new(arena_t *a) {
 
 int rib6_insert(arena_t *a, rib6_node_t **root, const u8 *prefix, u8 len,
                 u32 value) {
+  if (!a || !root || !prefix || len > 128)
+    return -1;
   rib6_node_t **curr = root;
   u8 i;
   for (i = 0; i < len; i++) {
@@ -215,6 +252,16 @@ int rib6_insert(arena_t *a, rib6_node_t **root, const u8 *prefix, u8 len,
     if (!*curr)
       return -1;
     memcpy((*curr)->prefix, prefix, 16);
+    if (len < 128) {
+      u8 byte = len >> 3;
+      u8 bits = len & 7;
+      if (bits)
+        (*curr)->prefix[byte] &= (u8)(0xFFU << (8 - bits));
+      else if (byte < 16)
+        (*curr)->prefix[byte] = 0;
+      for (u8 j = (u8)(byte + (bits ? 1 : 0)); j < 16; j++)
+        (*curr)->prefix[j] = 0;
+    }
     (*curr)->len = len;
   }
   (*curr)->has_value = 1;
@@ -223,13 +270,15 @@ int rib6_insert(arena_t *a, rib6_node_t **root, const u8 *prefix, u8 len,
 }
 
 int rib6_delete(rib6_node_t **node, const u8 *prefix, u8 len) {
-  if (!*node)
+  if (!node || !prefix || len > 128 || !*node || (*node)->len > len)
     return -1;
 
   if ((*node)->len == len) {
     if (!(*node)->has_value)
       return -1;
     (*node)->has_value = 0;
+    if (!(*node)->left && !(*node)->right)
+      *node = NULL;
     return 0;
   }
 
@@ -240,10 +289,14 @@ int rib6_delete(rib6_node_t **node, const u8 *prefix, u8 len) {
   } else {
     ret = rib6_delete(&((*node)->left), prefix, len);
   }
+  if (ret == 0 && !(*node)->has_value && !(*node)->left && !(*node)->right)
+    *node = NULL;
   return ret;
 }
 
 int rib6_lpm(const rib6_node_t *root, const u8 *addr, u8 max_len, u32 *val) {
+  if (!addr || !val || max_len > 128)
+    return 0;
   const rib6_node_t *curr = root;
   int found = 0;
   while (curr && curr->len <= max_len) {
@@ -264,6 +317,8 @@ int rib6_lpm(const rib6_node_t *root, const u8 *addr, u8 max_len, u32 *val) {
 }
 
 int rib6_has_descendants(const rib6_node_t *root, const u8 *addr, u8 len) {
+  if (!addr || len > 128)
+    return 0;
   const rib6_node_t *curr = root;
   while (curr && curr->len < len) {
     u8 bit = (addr[curr->len >> 3] >> (7 - (curr->len & 7))) & 1;
@@ -277,6 +332,8 @@ int rib6_has_descendants(const rib6_node_t *root, const u8 *addr, u8 len) {
 }
 
 rib6_node_t *rib6_find_node(const rib6_node_t *root, const u8 *addr, u8 len) {
+  if (!addr || len > 128)
+    return NULL;
   const rib6_node_t *curr = root;
   while (curr && curr->len < len) {
     u8 bit = (addr[curr->len >> 3] >> (7 - (curr->len & 7))) & 1;
@@ -302,7 +359,7 @@ u32 rib6_count_routes(const rib6_node_t *node) {
 
 static void build_poptrie4_node(arena_t *a, poptrie_builder_t *b,
                                 const rib4_node_t *rib_root, u32 path,
-                                int path_len, u32 node_idx, int *err) {
+                                u8 path_len, u32 node_idx, int *err) {
   if (*err)
     return;
 
@@ -310,21 +367,21 @@ static void build_poptrie4_node(arena_t *a, poptrie_builder_t *b,
   u64 leafvec = 0;
   u32 next_nodes[64];
   u32 next_leaves[64];
-  int next_nodes_count = 0;
-  int next_leaves_count = 0;
+  u32 next_nodes_count = 0;
+  u32 next_leaves_count = 0;
   u32 inherited_val = 0;
 
   rib4_lpm(rib_root, path, path_len, &inherited_val);
 
-  int i;
+  u32 i;
   for (i = 0; i < 64; i++) {
     int rem = 32 - path_len;
     u32 sub_path;
-    int sub_path_len;
+    u8 sub_path_len;
 
     if (rem >= 6) {
       sub_path = path | ((u32)i << (rem - 6));
-      sub_path_len = path_len + 6;
+      sub_path_len = (u8)(path_len + 6);
     } else {
       sub_path = path | ((u32)(i >> (6 - rem)));
       sub_path_len = 32;
@@ -358,10 +415,8 @@ static void build_poptrie4_node(arena_t *a, poptrie_builder_t *b,
     base0 = builder_alloc_leaves(a, b, next_leaves_count, err);
     if (*err)
       return;
-    if (!POPTRIE_INDEX_ONLY_VAL) {
-      for (i = 0; i < next_leaves_count; i++) {
-        b->leaves[base0 + i] = next_leaves[i];
-      }
+    for (i = 0; i < next_leaves_count; i++) {
+      b->leaves[base0 + i] = next_leaves[i];
     }
   }
 
@@ -377,14 +432,14 @@ static void build_poptrie4_node(arena_t *a, poptrie_builder_t *b,
   b->nodes[node_idx].base1 = base1;
 
   for (i = 0; i < next_nodes_count; i++) {
-    build_poptrie4_node(a, b, rib_root, next_nodes[i], path_len + 6, base1 + i,
-                        err);
+    build_poptrie4_node(a, b, rib_root, next_nodes[i], (u8)(path_len + 6),
+                        base1 + i, err);
   }
 }
 
 poptrie4_t *poptrie4_build(arena_t *a, const rib4_node_t *rib_root, int s) {
-  if (s > 24)
-    return NULL; /* Prevent arbitrary unbounded shift causing OOM */
+  if (!a || s < 0 || s > 24)
+    return NULL;
 
   poptrie4_t *p = (poptrie4_t *)arena_alloc(a, sizeof(poptrie4_t), 8);
   if (!p)
@@ -402,43 +457,48 @@ poptrie4_t *poptrie4_build(arena_t *a, const rib4_node_t *rib_root, int s) {
   b.nodes_len = 0;
 
   b.leaves_len = 0;
-  if (!POPTRIE_INDEX_ONLY_VAL) {
-    b.leaves_cap = 1024;
-    b.leaves = (poptrie_leaf_t *)arena_alloc(
-        a, sizeof(poptrie_leaf_t) * b.leaves_cap, 8);
-  } else {
-    b.leaves = NULL;
-    b.leaves_cap = 0;
-  }
+  b.leaves_cap = 1024;
+  b.leaves = (poptrie_leaf_t *)arena_alloc(
+      a, sizeof(poptrie_leaf_t) * b.leaves_cap, 8);
 
-  if (!b.nodes || (!b.leaves && !POPTRIE_INDEX_ONLY_VAL))
+  if (!b.nodes || !b.leaves)
     return NULL;
 
   int err = 0;
+  int have_direct_leaf = 0;
+  u32 last_direct_value = 0;
+  u32 last_direct_index = 0;
   u32 i;
   for (i = 0; i < (1U << s); i++) {
-    u32 path = i << (32 - s);
-    int has_desc = rib4_has_descendants(rib_root, path, s);
+    u32 path = s == 0 ? 0 : i << (32 - s);
+    int has_desc = rib4_has_descendants(rib_root, path, (u8)s);
 
     if (has_desc) {
       u32 node_idx = builder_alloc_nodes(a, &b, 1, &err);
       if (err)
         return NULL;
-      p->direct[i] = 0x80000000 | node_idx;
-      build_poptrie4_node(a, &b, rib_root, path, s, node_idx, &err);
+      p->direct[i] = POPTRIE_DIRECT_NODE | node_idx;
+      build_poptrie4_node(a, &b, rib_root, path, (u8)s, node_idx, &err);
       if (err)
         return NULL;
     } else {
       u32 lpm_val = 0;
-      if (rib4_lpm(rib_root, path, s, &lpm_val)) {
-        if (!POPTRIE_INDEX_ONLY_VAL) {
+      if (rib4_lpm(rib_root, path, (u8)s, &lpm_val)) {
+        if (!POPTRIE_INDEX_ONLY_VAL && lpm_val <= POPTRIE_DIRECT_INDEX_MASK) {
           p->direct[i] = lpm_val;
         } else {
-          u32 leaf_idx = builder_alloc_leaves(a, &b, 1, &err);
-          p->direct[i] = leaf_idx;
+          if (!have_direct_leaf || last_direct_value != lpm_val) {
+            last_direct_index = builder_alloc_leaves(a, &b, 1, &err);
+            if (err)
+              return NULL;
+            b.leaves[last_direct_index] = lpm_val;
+            last_direct_value = lpm_val;
+            have_direct_leaf = 1;
+          }
+          p->direct[i] = POPTRIE_DIRECT_LEAF | last_direct_index;
         }
       } else {
-        p->direct[i] = !POPTRIE_INDEX_ONLY_VAL ? 0 : 0xFFFFFFFF;
+        p->direct[i] = POPTRIE_DIRECT_NO_MATCH;
       }
     }
   }
@@ -451,20 +511,28 @@ poptrie4_t *poptrie4_build(arena_t *a, const rib4_node_t *rib_root, int s) {
   return p;
 }
 
-poptrie_leaf_t poptrie4_lookup(const poptrie4_t *p, u32 addr) {
+int poptrie4_lookup_ex(const poptrie4_t *p, u32 addr, poptrie_leaf_t *value) {
+  if (!p || !value)
+    return 0;
   u32 dir_idx = (p->s == 0) ? 0 : (addr >> (32 - p->s));
   u32 entry = p->direct[dir_idx];
   u32 node_idx;
 
-  if (POPTRIE_INDEX_ONLY_VAL && entry == 0xFFFFFFFF) {
-    return 0xFFFFFFFF;
+  if (entry == POPTRIE_DIRECT_NO_MATCH)
+    return 0;
+
+  u32 entry_type = entry & POPTRIE_DIRECT_TYPE_MASK;
+  if (entry_type == 0) {
+    *value = entry;
+    return 1;
+  }
+  if (entry_type == POPTRIE_DIRECT_LEAF) {
+    u32 leaf_idx = entry & POPTRIE_DIRECT_INDEX_MASK;
+    *value = !POPTRIE_INDEX_ONLY_VAL ? p->leaves[leaf_idx] : leaf_idx;
+    return 1;
   }
 
-  if (!(entry & 0x80000000)) {
-    return (poptrie_leaf_t)entry;
-  }
-
-  node_idx = entry & 0x3fffffff;
+  node_idx = entry & POPTRIE_DIRECT_INDEX_MASK;
   addr <<= p->s;
 
   while (1) {
@@ -475,16 +543,24 @@ poptrie_leaf_t poptrie4_lookup(const poptrie4_t *p, u32 addr) {
     u64 bit = 1ULL << chunk;
 
     if (node->vector & bit) {
-      u32 offset = __builtin_popcountll(node->vector & (bit - 1));
+      u32 offset = (u32)__builtin_popcountll(node->vector & (bit - 1));
       node_idx = node->base1 + offset;
     } else if (node->leafvec & bit) {
-      u32 offset = __builtin_popcountll(node->leafvec & (bit - 1));
-      return !POPTRIE_INDEX_ONLY_VAL ? p->leaves[node->base0 + offset]
-                                     : (node->base0 + offset);
+      u32 offset = (u32)__builtin_popcountll(node->leafvec & (bit - 1));
+      *value = !POPTRIE_INDEX_ONLY_VAL ? p->leaves[node->base0 + offset]
+                                       : (node->base0 + offset);
+      return 1;
     } else {
-      return !POPTRIE_INDEX_ONLY_VAL ? 0 : 0xFFFFFFFF;
+      return 0;
     }
   }
+}
+
+poptrie_leaf_t poptrie4_lookup(const poptrie4_t *p, u32 addr) {
+  poptrie_leaf_t value;
+  return poptrie4_lookup_ex(p, addr, &value)
+             ? value
+             : (!POPTRIE_INDEX_ONLY_VAL ? 0 : POPTRIE_DIRECT_NO_MATCH);
 }
 
 /*
@@ -493,7 +569,7 @@ poptrie_leaf_t poptrie4_lookup(const poptrie4_t *p, u32 addr) {
 
 static void build_poptrie6_node(arena_t *a, poptrie_builder_t *b,
                                 const rib6_node_t *rib_root, const u8 *path,
-                                int path_len, u32 node_idx, int *err) {
+                                u8 path_len, u32 node_idx, int *err) {
   if (*err)
     return;
 
@@ -501,13 +577,13 @@ static void build_poptrie6_node(arena_t *a, poptrie_builder_t *b,
   u64 leafvec = 0;
   u8 next_nodes[64][16];
   u32 next_leaves[64];
-  int next_nodes_count = 0;
-  int next_leaves_count = 0;
+  u32 next_nodes_count = 0;
+  u32 next_leaves_count = 0;
   u32 inherited_val = 0;
 
   rib6_lpm(rib_root, path, path_len, &inherited_val);
 
-  int i;
+  u32 i;
   for (i = 0; i < 64; i++) {
     u8 sub_path[16];
     memcpy(sub_path, path, 16);
@@ -522,12 +598,12 @@ static void build_poptrie6_node(arena_t *a, poptrie_builder_t *b,
         if (bit_val) {
           sub_path[byte_idx] |= (1 << (7 - bit_idx));
         } else {
-          sub_path[byte_idx] &= ~(1 << (7 - bit_idx));
+          sub_path[byte_idx] &= (u8) ~(1U << (7 - bit_idx));
         }
       }
     }
 
-    int sub_path_len = (path_len + 6 <= 128) ? (path_len + 6) : 128;
+    u8 sub_path_len = (u8)((path_len + 6 <= 128) ? (path_len + 6) : 128);
 
     if (sub_path_len == 128) {
       u32 val = inherited_val;
@@ -557,10 +633,8 @@ static void build_poptrie6_node(arena_t *a, poptrie_builder_t *b,
     base0 = builder_alloc_leaves(a, b, next_leaves_count, err);
     if (*err)
       return;
-    if (!POPTRIE_INDEX_ONLY_VAL) {
-      for (i = 0; i < next_leaves_count; i++) {
-        b->leaves[base0 + i] = next_leaves[i];
-      }
+    for (i = 0; i < next_leaves_count; i++) {
+      b->leaves[base0 + i] = next_leaves[i];
     }
   }
 
@@ -576,14 +650,14 @@ static void build_poptrie6_node(arena_t *a, poptrie_builder_t *b,
   b->nodes[node_idx].base1 = base1;
 
   for (i = 0; i < next_nodes_count; i++) {
-    build_poptrie6_node(a, b, rib_root, next_nodes[i], path_len + 6, base1 + i,
-                        err);
+    build_poptrie6_node(a, b, rib_root, next_nodes[i], (u8)(path_len + 6),
+                        base1 + i, err);
   }
 }
 
 poptrie6_t *poptrie6_build(arena_t *a, const rib6_node_t *rib_root, int s) {
-  if (s > 24)
-    return NULL; /* Prevent arbitrary unbounded shift causing OOM */
+  if (!a || s < 0 || s > 24)
+    return NULL;
 
   poptrie6_t *p = (poptrie6_t *)arena_alloc(a, sizeof(poptrie6_t), 8);
   if (!p)
@@ -601,19 +675,17 @@ poptrie6_t *poptrie6_build(arena_t *a, const rib6_node_t *rib_root, int s) {
   b.nodes_len = 0;
 
   b.leaves_len = 0;
-  if (!POPTRIE_INDEX_ONLY_VAL) {
-    b.leaves_cap = 1024;
-    b.leaves = (poptrie_leaf_t *)arena_alloc(
-        a, sizeof(poptrie_leaf_t) * b.leaves_cap, 8);
-  } else {
-    b.leaves = NULL;
-    b.leaves_cap = 0;
-  }
+  b.leaves_cap = 1024;
+  b.leaves = (poptrie_leaf_t *)arena_alloc(
+      a, sizeof(poptrie_leaf_t) * b.leaves_cap, 8);
 
-  if (!b.nodes || (!b.leaves && !POPTRIE_INDEX_ONLY_VAL))
+  if (!b.nodes || !b.leaves)
     return NULL;
 
   int err = 0;
+  int have_direct_leaf = 0;
+  u32 last_direct_value = 0;
+  u32 last_direct_index = 0;
   u32 i;
   for (i = 0; i < (1U << s); i++) {
     u8 path[16];
@@ -627,27 +699,34 @@ poptrie6_t *poptrie6_build(arena_t *a, const rib6_node_t *rib_root, int s) {
       }
     }
 
-    int has_desc = rib6_has_descendants(rib_root, path, s);
+    int has_desc = rib6_has_descendants(rib_root, path, (u8)s);
 
     if (has_desc) {
       u32 node_idx = builder_alloc_nodes(a, &b, 1, &err);
       if (err)
         return NULL;
-      p->direct[i] = 0x80000000 | node_idx;
-      build_poptrie6_node(a, &b, rib_root, path, s, node_idx, &err);
+      p->direct[i] = POPTRIE_DIRECT_NODE | node_idx;
+      build_poptrie6_node(a, &b, rib_root, path, (u8)s, node_idx, &err);
       if (err)
         return NULL;
     } else {
       u32 lpm_val = 0;
-      if (rib6_lpm(rib_root, path, s, &lpm_val)) {
-        if (!POPTRIE_INDEX_ONLY_VAL) {
+      if (rib6_lpm(rib_root, path, (u8)s, &lpm_val)) {
+        if (!POPTRIE_INDEX_ONLY_VAL && lpm_val <= POPTRIE_DIRECT_INDEX_MASK) {
           p->direct[i] = lpm_val;
         } else {
-          u32 leaf_idx = builder_alloc_leaves(a, &b, 1, &err);
-          p->direct[i] = leaf_idx;
+          if (!have_direct_leaf || last_direct_value != lpm_val) {
+            last_direct_index = builder_alloc_leaves(a, &b, 1, &err);
+            if (err)
+              return NULL;
+            b.leaves[last_direct_index] = lpm_val;
+            last_direct_value = lpm_val;
+            have_direct_leaf = 1;
+          }
+          p->direct[i] = POPTRIE_DIRECT_LEAF | last_direct_index;
         }
       } else {
-        p->direct[i] = !POPTRIE_INDEX_ONLY_VAL ? 0 : 0xFFFFFFFF;
+        p->direct[i] = POPTRIE_DIRECT_NO_MATCH;
       }
     }
   }
@@ -660,7 +739,10 @@ poptrie6_t *poptrie6_build(arena_t *a, const rib6_node_t *rib_root, int s) {
   return p;
 }
 
-poptrie_leaf_t poptrie6_lookup(const poptrie6_t *p, const u8 *ip) {
+int poptrie6_lookup_ex(const poptrie6_t *p, const u8 *ip,
+                       poptrie_leaf_t *value) {
+  if (!p || !ip || !value)
+    return 0;
   u32 dir_idx = (ip[0] << 8) | ip[1];
   u32 entry;
   u32 node_idx;
@@ -684,15 +766,21 @@ poptrie_leaf_t poptrie6_lookup(const poptrie6_t *p, const u8 *ip) {
   padded_ip[16] = 0;
   padded_ip[17] = 0;
 
-  if (POPTRIE_INDEX_ONLY_VAL && entry == 0xFFFFFFFF) {
-    return 0xFFFFFFFF;
+  if (entry == POPTRIE_DIRECT_NO_MATCH)
+    return 0;
+
+  u32 entry_type = entry & POPTRIE_DIRECT_TYPE_MASK;
+  if (entry_type == 0) {
+    *value = entry;
+    return 1;
+  }
+  if (entry_type == POPTRIE_DIRECT_LEAF) {
+    u32 leaf_idx = entry & POPTRIE_DIRECT_INDEX_MASK;
+    *value = !POPTRIE_INDEX_ONLY_VAL ? p->leaves[leaf_idx] : leaf_idx;
+    return 1;
   }
 
-  if (!(entry & 0x80000000)) {
-    return (poptrie_leaf_t)entry;
-  }
-
-  node_idx = entry & 0x3fffffff;
+  node_idx = entry & POPTRIE_DIRECT_INDEX_MASK;
   bit_offset = p->s;
 
   while (1) {
@@ -707,14 +795,22 @@ poptrie_leaf_t poptrie6_lookup(const poptrie6_t *p, const u8 *ip) {
     u64 bit = 1ULL << chunk;
 
     if (node->vector & bit) {
-      u32 offset = __builtin_popcountll(node->vector & (bit - 1));
+      u32 offset = (u32)__builtin_popcountll(node->vector & (bit - 1));
       node_idx = node->base1 + offset;
     } else if (node->leafvec & bit) {
-      u32 offset = __builtin_popcountll(node->leafvec & (bit - 1));
-      return !POPTRIE_INDEX_ONLY_VAL ? p->leaves[node->base0 + offset]
-                                     : (node->base0 + offset);
+      u32 offset = (u32)__builtin_popcountll(node->leafvec & (bit - 1));
+      *value = !POPTRIE_INDEX_ONLY_VAL ? p->leaves[node->base0 + offset]
+                                       : (node->base0 + offset);
+      return 1;
     } else {
-      return !POPTRIE_INDEX_ONLY_VAL ? 0 : 0xFFFFFFFF;
+      return 0;
     }
   }
+}
+
+poptrie_leaf_t poptrie6_lookup(const poptrie6_t *p, const u8 *ip) {
+  poptrie_leaf_t value;
+  return poptrie6_lookup_ex(p, ip, &value)
+             ? value
+             : (!POPTRIE_INDEX_ONLY_VAL ? 0 : POPTRIE_DIRECT_NO_MATCH);
 }

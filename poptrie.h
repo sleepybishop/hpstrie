@@ -32,6 +32,16 @@ typedef uint64_t u64;
 #define POPTRIE_S                                                              \
   18 /* Default direct-pointing table size (2^18 = 262144 entries) */
 
+/* Internal direct-table encoding. Values that collide with type bits are
+ * stored in the leaf array so the full uint32_t payload domain remains
+ * available. */
+#define POPTRIE_DIRECT_INDEX_MASK 0x3FFFFFFFU
+#define POPTRIE_DIRECT_TYPE_MASK 0xC0000000U
+#define POPTRIE_DIRECT_LEAF 0x40000000U
+#define POPTRIE_DIRECT_NODE 0x80000000U
+#define POPTRIE_DIRECT_SUCCINCT 0xC0000000U
+#define POPTRIE_DIRECT_NO_MATCH 0xFFFFFFFFU
+
 #ifdef POPTRIE_NO_PADDING
 #define POPTRIE_NODE_ALIGN 8
 #else
@@ -122,6 +132,9 @@ u32 rib4_count_routes(const rib4_node_t *node);
  */
 poptrie4_t *poptrie4_build(arena_t *a, const rib4_node_t *rib_root, int s);
 poptrie_leaf_t poptrie4_lookup(const poptrie4_t *p, u32 addr);
+/* Returns 1 on match and stores the value/rank in value, or returns 0 when no
+ * prefix matches. */
+int poptrie4_lookup_ex(const poptrie4_t *p, u32 addr, poptrie_leaf_t *value);
 
 /*
  * IPv6 RIB API
@@ -140,6 +153,10 @@ u32 rib6_count_routes(const rib6_node_t *node);
  */
 poptrie6_t *poptrie6_build(arena_t *a, const rib6_node_t *rib_root, int s);
 poptrie_leaf_t poptrie6_lookup(const poptrie6_t *p, const u8 *ip);
+/* Returns 1 on match and stores the value/rank in value, or returns 0 when no
+ * prefix matches. */
+int poptrie6_lookup_ex(const poptrie6_t *p, const u8 *ip,
+                       poptrie_leaf_t *value);
 
 #ifdef __cplusplus
 }

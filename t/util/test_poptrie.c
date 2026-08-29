@@ -34,6 +34,44 @@ static void ip6_parse(const char *ip_str, u8 *ip) {
   }
 }
 
+static u32 pop4_result_value(const poptrie4_t *p, u32 result) {
+#ifdef POPTRIE_INDEX_ONLY
+  return p->leaves[result];
+#else
+  (void)p;
+  return result;
+#endif
+}
+
+static u32 hps4_result_value(const hpstrie4_t *p, u32 result) {
+#ifdef POPTRIE_INDEX_ONLY
+  return result < p->leaves_len ? p->leaves[result]
+                                : p->succinct_leaves[result - p->leaves_len];
+#else
+  (void)p;
+  return result;
+#endif
+}
+
+static u32 pop6_result_value(const poptrie6_t *p, u32 result) {
+#ifdef POPTRIE_INDEX_ONLY
+  return p->leaves[result];
+#else
+  (void)p;
+  return result;
+#endif
+}
+
+static u32 hps6_result_value(const hpstrie6_t *p, u32 result) {
+#ifdef POPTRIE_INDEX_ONLY
+  return result < p->leaves_len ? p->leaves[result]
+                                : p->succinct_leaves[result - p->leaves_len];
+#else
+  (void)p;
+  return result;
+#endif
+}
+
 /* Test IPv4 correctness for both Poptrie and HPS-Trie */
 static int test_ipv4_correctness(void) {
   printf("--- Running IPv4 Correctness Tests ---\n");
@@ -85,14 +123,17 @@ static int test_ipv4_correctness(void) {
     u32 addr = ip4_parse(queries[i].ip);
     u32 got_pop = poptrie4_lookup(pop, addr);
     u32 got_hps = hpstrie4_lookup(hps, addr);
+    u32 got_pop_value = pop4_result_value(pop, got_pop);
+    u32 got_hps_value = hps4_result_value(hps, got_hps);
     u32 rib_got = 0;
     rib4_lpm(rib, addr, 32, &rib_got);
 
     printf("Lookup %s: Expected %u, Poptrie %u, HPS-Trie %u, RIB %u\n",
-           queries[i].ip, queries[i].expected_nh, got_pop, got_hps, rib_got);
-    assert(got_pop == queries[i].expected_nh);
-    assert(got_hps == queries[i].expected_nh);
-    assert(got_pop == rib_got);
+           queries[i].ip, queries[i].expected_nh, got_pop_value, got_hps_value,
+           rib_got);
+    assert(got_pop_value == queries[i].expected_nh);
+    assert(got_hps_value == queries[i].expected_nh);
+    assert(got_pop_value == rib_got);
   }
 
   /* Test route deletion */
@@ -115,11 +156,13 @@ static int test_ipv4_correctness(void) {
   u32 addr = ip4_parse("192.168.1.130");
   u32 got_pop = poptrie4_lookup(pop2, addr);
   u32 got_hps = hpstrie4_lookup(hps2, addr);
+  u32 got_pop_value = pop4_result_value(pop2, got_pop);
+  u32 got_hps_value = hps4_result_value(hps2, got_hps);
   printf("After deletion: Lookup 192.168.1.130: Expected 21, Poptrie %u, "
          "HPS-Trie %u\n",
-         got_pop, got_hps);
-  assert(got_pop == 21);
-  assert(got_hps == 21);
+         got_pop_value, got_hps_value);
+  assert(got_pop_value == 21);
+  assert(got_hps_value == 21);
 
   arena_destroy(&a);
   arena_destroy(&a2);
@@ -184,14 +227,17 @@ static int test_ipv6_correctness(void) {
     ip6_parse(queries[i].ip, query_ip);
     u32 got_pop = poptrie6_lookup(pop, query_ip);
     u32 got_hps = hpstrie6_lookup(hps, query_ip);
+    u32 got_pop_value = pop6_result_value(pop, got_pop);
+    u32 got_hps_value = hps6_result_value(hps, got_hps);
     u32 rib_got = 0;
     rib6_lpm(rib, query_ip, 128, &rib_got);
 
     printf("Lookup %s: Expected %u, Poptrie %u, HPS-Trie %u, RIB %u\n",
-           queries[i].ip, queries[i].expected_nh, got_pop, got_hps, rib_got);
-    assert(got_pop == queries[i].expected_nh);
-    assert(got_hps == queries[i].expected_nh);
-    assert(got_pop == rib_got);
+           queries[i].ip, queries[i].expected_nh, got_pop_value, got_hps_value,
+           rib_got);
+    assert(got_pop_value == queries[i].expected_nh);
+    assert(got_hps_value == queries[i].expected_nh);
+    assert(got_pop_value == rib_got);
   }
 
   arena_destroy(&a);
@@ -218,8 +264,10 @@ static int test_succinct_boundary_cases(void) {
     assert(hps != NULL);
     assert(hps->succinct_descs_len > 0);
 
-    assert(hpstrie4_lookup(hps, ip4_parse("10.0.0.1")) == 42);
-    assert(hpstrie4_lookup(hps, ip4_parse("11.0.0.1")) == 0);
+    u32 result = hpstrie4_lookup(hps, ip4_parse("10.0.0.1"));
+    assert(hps4_result_value(hps, result) == 42);
+    poptrie_leaf_t no_match;
+    assert(!hpstrie4_lookup_ex(hps, ip4_parse("11.0.0.1"), &no_match));
 
     arena_destroy(&a);
   }
@@ -239,10 +287,14 @@ static int test_succinct_boundary_cases(void) {
     assert(hps != NULL);
     assert(hps->succinct_descs_len > 0);
 
-    assert(hpstrie4_lookup(hps, ip4_parse("16.0.0.1")) == 30);
-    assert(hpstrie4_lookup(hps, ip4_parse("16.0.1.1")) == 20);
-    assert(hpstrie4_lookup(hps, ip4_parse("16.1.1.1")) == 10);
-    assert(hpstrie4_lookup(hps, ip4_parse("17.0.0.1")) == 0);
+    assert(hps4_result_value(
+               hps, hpstrie4_lookup(hps, ip4_parse("16.0.0.1"))) == 30);
+    assert(hps4_result_value(
+               hps, hpstrie4_lookup(hps, ip4_parse("16.0.1.1"))) == 20);
+    assert(hps4_result_value(
+               hps, hpstrie4_lookup(hps, ip4_parse("16.1.1.1"))) == 10);
+    poptrie_leaf_t no_match;
+    assert(!hpstrie4_lookup_ex(hps, ip4_parse("17.0.0.1"), &no_match));
 
     arena_destroy(&a);
   }
@@ -262,15 +314,91 @@ static int test_succinct_boundary_cases(void) {
     assert(hps != NULL);
     assert(hps->succinct_descs_len > 0);
 
-    assert(hpstrie4_lookup(hps, ip4_parse("240.0.0.1")) == 30);
-    assert(hpstrie4_lookup(hps, ip4_parse("200.0.0.1")) == 20);
-    assert(hpstrie4_lookup(hps, ip4_parse("150.0.0.1")) == 10);
-    assert(hpstrie4_lookup(hps, ip4_parse("10.0.0.1")) == 0);
+    assert(hps4_result_value(
+               hps, hpstrie4_lookup(hps, ip4_parse("240.0.0.1"))) == 30);
+    assert(hps4_result_value(
+               hps, hpstrie4_lookup(hps, ip4_parse("200.0.0.1"))) == 20);
+    assert(hps4_result_value(
+               hps, hpstrie4_lookup(hps, ip4_parse("150.0.0.1"))) == 10);
+    poptrie_leaf_t no_match;
+    assert(!hpstrie4_lookup_ex(hps, ip4_parse("10.0.0.1"), &no_match));
 
     arena_destroy(&a);
   }
 
   printf("Succinct Trie Boundary Tests Passed!\n");
+  return 0;
+}
+
+static int test_api_edge_cases(void) {
+  printf("--- Running API Edge-Case Tests ---\n");
+
+  arena_t allocation_arena;
+  arena_init(&allocation_arena, NULL, NULL, NULL, 16);
+  void *aligned = arena_alloc(&allocation_arena, 4097, 64);
+  assert(aligned != NULL);
+  assert(((uintptr_t)aligned & 63U) == 0);
+  arena_destroy(&allocation_arena);
+
+  arena_t a;
+  arena_init(&a, NULL, NULL, NULL, 64 * 1024);
+  rib4_node_t *rib4 = NULL;
+  rib6_node_t *rib6 = NULL;
+  u8 ip6[16] = {0};
+
+  assert(rib4_insert(&a, &rib4, 0, 33, 1) == -1);
+  assert(rib6_insert(&a, &rib6, ip6, 129, 1) == -1);
+  assert(poptrie4_build(&a, rib4, -1) == NULL);
+  assert(poptrie6_build(&a, rib6, -1) == NULL);
+  assert(hpstrie4_build(&a, rib4, -1) == NULL);
+  assert(hpstrie6_build(&a, rib6, -1) == NULL);
+
+  assert(rib4_insert(&a, &rib4, 0, 0, 0xFFFFFFFFU) == 0);
+  poptrie4_t *pop4 = poptrie4_build(&a, rib4, 4);
+  hpstrie4_t *hps4 = hpstrie4_build(&a, rib4, 4);
+  assert(pop4 != NULL && hps4 != NULL);
+  poptrie_leaf_t pop_result;
+  poptrie_leaf_t hps_result;
+  assert(poptrie4_lookup_ex(pop4, 0x12345678U, &pop_result));
+  assert(hpstrie4_lookup_ex(hps4, 0x12345678U, &hps_result));
+  assert(pop4_result_value(pop4, pop_result) == 0xFFFFFFFFU);
+  assert(hps4_result_value(hps4, hps_result) == 0xFFFFFFFFU);
+
+  rib4_node_t *empty4 = NULL;
+  poptrie4_t *empty_pop = poptrie4_build(&a, empty4, 0);
+  hpstrie4_t *empty_hps = hpstrie4_build(&a, empty4, 0);
+  assert(empty_pop != NULL && empty_hps != NULL);
+  assert(!poptrie4_lookup_ex(empty_pop, 0, &pop_result));
+  assert(!hpstrie4_lookup_ex(empty_hps, 0, &hps_result));
+
+  rib4_node_t *zero4 = NULL;
+  assert(rib4_insert(&a, &zero4, 0x0A000000U, 8, 0) == 0);
+  poptrie4_t *zero_pop = poptrie4_build(&a, zero4, 4);
+  hpstrie4_t *zero_hps = hpstrie4_build(&a, zero4, 4);
+  assert(zero_pop != NULL && zero_hps != NULL);
+  assert(poptrie4_lookup_ex(zero_pop, 0x0A010203U, &pop_result));
+  assert(hpstrie4_lookup_ex(zero_hps, 0x0A010203U, &hps_result));
+  assert(pop4_result_value(zero_pop, pop_result) == 0);
+  assert(hps4_result_value(zero_hps, hps_result) == 0);
+  assert(!poptrie4_lookup_ex(zero_pop, 0x0B010203U, &pop_result));
+  assert(!hpstrie4_lookup_ex(zero_hps, 0x0B010203U, &hps_result));
+
+  rib4_node_t *pruned4 = NULL;
+  assert(rib4_insert(&a, &pruned4, 0x0A000001U, 8, 7) == 0);
+  assert(pruned4 != NULL);
+  assert(rib4_delete(&pruned4, 0x0A000000U, 8) == 0);
+  assert(pruned4 == NULL);
+
+  rib6_node_t *pruned6 = NULL;
+  ip6[0] = 0x20;
+  ip6[1] = 0x01;
+  assert(rib6_insert(&a, &pruned6, ip6, 16, 9) == 0);
+  assert(pruned6 != NULL);
+  assert(rib6_delete(&pruned6, ip6, 16) == 0);
+  assert(pruned6 == NULL);
+
+  arena_destroy(&a);
+  printf("API Edge-Case Tests Passed!\n");
   return 0;
 }
 
@@ -292,9 +420,9 @@ static int run_benchmarks(void) {
   rib4_insert(&a, &rib4, 0, 0, 1);
 
   for (i = 0; i < num_routes; i++) {
-    u32 prefix = ((u32)rand() << 16) | rand();
-    u8 len = 8 + (rand() % 25);
-    u32 nh = 2 + (rand() % 1000);
+    u32 prefix = ((u32)rand() << 16) | (u32)rand();
+    u8 len = (u8)(8 + (rand() % 25));
+    u32 nh = (u32)(2 + (rand() % 1000));
     rib4_insert(&a, &rib4, prefix & (0xFFFFFFFF << (32 - len)), len, nh);
   }
 
@@ -316,9 +444,9 @@ static int run_benchmarks(void) {
          hps_build_time, hps4->nodes_len, hps4->leaves_len,
          hps4->succinct_descs_len);
 
-  u32 *queries = malloc(sizeof(u32) * num_lookups);
+  u32 *queries = malloc(sizeof(u32) * (size_t)num_lookups);
   for (i = 0; i < num_lookups; i++) {
-    queries[i] = ((u32)rand() << 16) | rand();
+    queries[i] = ((u32)rand() << 16) | (u32)rand();
   }
 
 #ifdef POPTRIE_INDEX_ONLY
@@ -444,7 +572,7 @@ static int run_dbip_benchmark(const char *filepath) {
       }
       u32 start = ip4_parse(start_str);
       u32 end = ip4_parse(end_str);
-      u32 val = (cc[0] << 8) | cc[1];
+      u32 val = ((u32)(unsigned char)cc[0] << 8) | (u32)(unsigned char)cc[1];
       insert_ipv4_range(&a, &rib, start, end, val);
       count++;
     }
@@ -481,10 +609,10 @@ static int run_dbip_benchmark(const char *filepath) {
 
   /* Run lookups */
   int num_lookups = 10000000;
-  u32 *queries = malloc(sizeof(u32) * num_lookups);
+  u32 *queries = malloc(sizeof(u32) * (size_t)num_lookups);
   int i;
   for (i = 0; i < num_lookups; i++) {
-    queries[i] = ((u32)rand() << 16) | rand();
+    queries[i] = ((u32)rand() << 16) | (u32)rand();
   }
 
 #ifdef POPTRIE_INDEX_ONLY
@@ -547,6 +675,7 @@ int main(int argc, char *argv[]) {
     ret |= test_ipv4_correctness();
     ret |= test_ipv6_correctness();
     ret |= test_succinct_boundary_cases();
+    ret |= test_api_edge_cases();
     ret |= run_benchmarks();
     return ret;
   }
@@ -557,6 +686,8 @@ int main(int argc, char *argv[]) {
     return test_ipv6_correctness();
   } else if (strcmp(argv[1], "succinct") == 0) {
     return test_succinct_boundary_cases();
+  } else if (strcmp(argv[1], "edge") == 0) {
+    return test_api_edge_cases();
   } else if (strcmp(argv[1], "bench") == 0) {
     return run_benchmarks();
   } else if (strcmp(argv[1], "dbip") == 0) {
@@ -567,8 +698,9 @@ int main(int argc, char *argv[]) {
     return run_dbip_benchmark(argv[2]);
   } else {
     printf("Unknown argument: %s\n", argv[1]);
-    printf("Usage: %s [ipv4|ipv6|succinct|bench|dbip <path_to_dbip.csv>]\n",
-           argv[0]);
+    printf(
+        "Usage: %s [ipv4|ipv6|succinct|edge|bench|dbip <path_to_dbip.csv>]\n",
+        argv[0]);
     return -1;
   }
 }
