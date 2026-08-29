@@ -1,6 +1,11 @@
 # Compiled binaries
 test_poptrie
 test_cpp
+test_range_array
+test_poptrie_sanitize
+test_range_array_sanitize
+test_poptrie_index
+test_poptrie_32_nopad
 gtt
 
 # Object files
@@ -17,3 +22,5 @@ prepare_data.py
 *.bin
 *.txt
 *.gz
+*.csv
+test_*.py
