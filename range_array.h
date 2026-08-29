@@ -6,8 +6,10 @@
 
 void range_array_init(void);
 
-void range_array_compile4(const rib4_node_t *rib4);
-void range_array_compile6(const rib6_node_t *rib6);
+/* Compilation replaces the previously compiled index for that address family.
+ * Returns 0 on success and -1 on allocation/value-table failure. */
+int range_array_compile4(const rib4_node_t *rib4);
+int range_array_compile6(const rib6_node_t *rib6);
 
 uint32_t range_array_lookup4(uint32_t ip);
 uint32_t range_array_lookup6(const uint8_t *ip);
