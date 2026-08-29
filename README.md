@@ -8,21 +8,29 @@ A fast ip lookup library implementing a hybrid **HPS-Trie (Hybrid Poptrie + Succ
 
 When linking IP prefixes to large or dense ancillary data (e.g., GeoIP location records, proxy metadata, next-hop info), you can design the trie in one of two ways. The choice of trie architecture has a massive impact on memory and cache efficiency.
 
-  - Value Tags: The trie itself stores the values directly in its internal leaf arrays
-  - Index Only: The trie acts as a pure structural index, returning a unique global leaf rank (offset) `[0, L-1]` upon lookup. The caller uses this index to query their own flat, dense external array in DRAM.*
+  - Value mode: The trie returns the full 32-bit values stored in its leaf arrays. Use the `*_lookup_ex` APIs when a stored zero must be distinguished from no match.
+  - Index-only mode: With `POPTRIE_INDEX_ONLY`, lookup returns a global leaf rank `[0, L-1]`. The compact `leaves` arrays retain the build-time 32-bit mapping so callers can construct a larger external payload array. HPS ranks address `leaves` first, followed by `succinct_leaves`.
 
 ---
 
 ## Module Architecture
 
-The codebase is split into three clean, independent modules:
+The codebase is split into four modules:
 
 1. **`poptrie`** ([poptrie.h](poptrie.h) / [poptrie.c](poptrie.c))
    - A pure, standard Poptrie library (6-bit stride, 64-way compression, direct pointing table).
 2. **`sparse_louds`** ([sparse_louds.h](sparse_louds.h) / [sparse_louds.c](sparse_louds.c))
-   - A standalone Bit-Parallel LOUDS-Sparse Succinct Trie module. Represents binary tries of up to 64 nodes in a 40-byte descriptor using parallel 64-bit bit-vectors, executing $O(1)$ branchless lookup via `popcnt`.
+   - A standalone bit-parallel LOUDS-Sparse succinct trie module. It uses bounded-depth traversal and constant-time `popcnt` rank operations. The default cache-aligned 64-bit descriptor is 64 bytes; `POPTRIE_NO_PADDING` reduces it to 40 bytes.
 3. **`hpstrie`** ([hpstrie.h](hpstrie.h) / [hpstrie.c](hpstrie.c))
    - The hybrid trie coordinator. It analyzes subtree density during the build phase and compiles sparse subtrees into succinct LOUDS-sparse tries, delegating lookups to the appropriate backend.
+4. **`range_array`** ([range_array.h](range_array.h) / [range_array.c](range_array.c))
+   - An alternative process-global range index. Compilation replaces the previous index for that address family and reports allocation/value-table failures. This module is not safe for concurrent mutation.
+
+HPS-Trie primarily trades lookup throughput for a smaller structure and faster builds; it is not expected to outperform pure Poptrie for every route distribution. Benchmark both implementations against representative data.
+
+`HPSTRIE_SUCCINCT_THRESHOLD` controls the maximum number of internal nodes moved into one succinct descriptor and defaults to `SUCCINCT_MAX_NODES`. Lower values favor more Poptrie nodes; higher values favor compression.
+
+IPv4 prefix lengths must be in `[0,32]`, IPv6 lengths in `[0,128]`, and direct-table widths in `[0,24]`. Invalid inputs are rejected.
 
 ---
 
@@ -65,5 +73,3 @@ make indent
   * *Paper*: Huchen Zhang, Hyeontaek Lim, Viktor Leis, David G. Andersen, Michael Kaminsky, Kimberly Keeton, Andy Pavlo. [SuRF: Practical Range Query Filtering with Succinct Tries](https://db.cs.cmu.edu/papers/2018/surf-sigmod2018.pdf). In *Proceedings of the 2018 ACM SIGMOD International Conference on Management of Data (SIGMOD '18)*.
 * **Poptrie**: The dense indexing portion of this library is based on the original Poptrie paper:
   * *Paper*: Hirochika Asai, Yasuhiro Ohara. [Poptrie: A Compressed Trie with Popcount for Fast IP Routing Table Lookup](https://dl.acm.org/doi/10.1145/2740070.2626294). In *Proceedings of the 2015 ACM SIGCOMM Conference (SIGCOMM '15)*.
-
-

@@ -16,16 +16,51 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential perl
+        sudo apt-get install -y build-essential clang-format perl
 
     - name: Format Check
       run: |
-        # Verify code is formatted
-        make indent
-        git diff --exit-code
+        make format-check
 
     - name: Build
       run: make
 
     - name: Run Tests
       run: make check
+
+    - name: Sanitizers
+      env:
+        ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+        UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      run: |
+        gcc -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+          -I. -DPOPTRIE_SUCCINCT_64 poptrie.c sparse_louds.c hpstrie.c \
+          t/util/test_poptrie.c -o test_poptrie_sanitize
+        gcc -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+          -I. poptrie.c range_array.c t/util/test_range_array.c \
+          -o test_range_array_sanitize
+        ./test_poptrie_sanitize ipv4
+        ./test_poptrie_sanitize ipv6
+        ./test_poptrie_sanitize succinct
+        ./test_poptrie_sanitize edge
+        ./test_range_array_sanitize
+
+    - name: Compile-time variants
+      run: |
+        gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow \
+          -Werror -I. \
+          -DPOPTRIE_SUCCINCT_64 -DPOPTRIE_INDEX_ONLY \
+          poptrie.c sparse_louds.c hpstrie.c t/util/test_poptrie.c \
+          -o test_poptrie_index
+        ./test_poptrie_index ipv4
+        ./test_poptrie_index ipv6
+        ./test_poptrie_index succinct
+        ./test_poptrie_index edge
+        gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow \
+          -Werror -I. -DPOPTRIE_NO_PADDING \
+          poptrie.c sparse_louds.c hpstrie.c t/util/test_poptrie.c \
+          -o test_poptrie_32_nopad
+        ./test_poptrie_32_nopad ipv4
+        ./test_poptrie_32_nopad ipv6
+        ./test_poptrie_32_nopad succinct
+        ./test_poptrie_32_nopad edge
