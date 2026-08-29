@@ -398,6 +398,36 @@ static int test_api_edge_cases(void) {
   assert(pruned6 == NULL);
 
   arena_destroy(&a);
+
+  /* Exercise the wide-load IPv6 direct-index path at byte-aligned and
+   * unaligned table widths. */
+  {
+    static const int strides[] = {0, 1, 7, 15, 16, 17};
+    size_t stride_idx;
+    for (stride_idx = 0; stride_idx < sizeof(strides) / sizeof(strides[0]);
+         stride_idx++) {
+      arena_t stride_arena;
+      arena_init(&stride_arena, NULL, NULL, NULL, 64 * 1024);
+      rib6_node_t *stride_rib = NULL;
+      u8 route[16];
+      u8 inside[16];
+      u8 outside[16];
+      ip6_parse("2001:0db8:0000:0000:0000:0000:0000:0000", route);
+      ip6_parse("2001:0db8:1234:0000:0000:0000:0000:0001", inside);
+      ip6_parse("3001:0db8:1234:0000:0000:0000:0000:0001", outside);
+      assert(rib6_insert(&stride_arena, &stride_rib, route, 0, 11) == 0);
+      assert(rib6_insert(&stride_arena, &stride_rib, route, 32, 22) == 0);
+      hpstrie6_t *stride_hps =
+          hpstrie6_build(&stride_arena, stride_rib, strides[stride_idx]);
+      assert(stride_hps != NULL);
+      assert(hps6_result_value(stride_hps,
+                               hpstrie6_lookup(stride_hps, inside)) == 22);
+      assert(hps6_result_value(stride_hps,
+                               hpstrie6_lookup(stride_hps, outside)) == 11);
+      arena_destroy(&stride_arena);
+    }
+  }
+
   printf("API Edge-Case Tests Passed!\n");
   return 0;
 }
@@ -440,21 +470,50 @@ static int run_benchmarks(void) {
   end = clock();
   double hps_build_time = (double)(end - start) / CLOCKS_PER_SEC;
   printf("Hybrid HPS-Trie built in %.3f seconds. Nodes: %u, Leaves: %u, "
-         "Succinct Descs: %u\n",
+         "Succinct Descs: %u, Succinct Leaves: %u\n",
          hps_build_time, hps4->nodes_len, hps4->leaves_len,
-         hps4->succinct_descs_len);
+         hps4->succinct_descs_len, hps4->succinct_leaves_len);
+
+  size_t direct_bytes = ((size_t)1U << POPTRIE_S) * sizeof(u32);
+  size_t pop_bytes = direct_bytes +
+                     (size_t)pop4->nodes_len * sizeof(poptrie_node_t) +
+                     (size_t)pop4->leaves_len * sizeof(poptrie_leaf_t);
+  size_t hps_bytes =
+      direct_bytes + (size_t)hps4->nodes_len * sizeof(poptrie_node_t) +
+      (size_t)hps4->leaves_len * sizeof(poptrie_leaf_t) +
+      (size_t)hps4->succinct_descs_len * sizeof(succinct_trie_desc_t) +
+      (size_t)hps4->succinct_leaves_len * sizeof(poptrie_leaf_t);
+  printf("Lookup storage: Pure %.2f MiB, HPS %.2f MiB (%.1f%%)\n",
+         (double)pop_bytes / (1024.0 * 1024.0),
+         (double)hps_bytes / (1024.0 * 1024.0),
+         100.0 * (double)hps_bytes / (double)pop_bytes);
 
   u32 *queries = malloc(sizeof(u32) * (size_t)num_lookups);
+  if (!queries) {
+    arena_destroy(&a);
+    return -1;
+  }
   for (i = 0; i < num_lookups; i++) {
     queries[i] = ((u32)rand() << 16) | (u32)rand();
   }
 
 #ifdef POPTRIE_INDEX_ONLY
   u32 *pop4_val = malloc(sizeof(u32) * pop4->leaves_len);
+  if (!pop4_val) {
+    free(queries);
+    arena_destroy(&a);
+    return -1;
+  }
   for (i = 0; i < (int)pop4->leaves_len; i++)
     pop4_val[i] = i + 5;
   u32 *hps4_val =
       malloc(sizeof(u32) * (hps4->leaves_len + hps4->succinct_leaves_len));
+  if (!hps4_val) {
+    free(pop4_val);
+    free(queries);
+    arena_destroy(&a);
+    return -1;
+  }
   for (i = 0; i < (int)(hps4->leaves_len + hps4->succinct_leaves_len); i++)
     hps4_val[i] = i + 5;
 #endif
@@ -499,14 +558,16 @@ static int run_benchmarks(void) {
       hps_lookup_time, hps_speed);
 
   printf("Verifying HPS-Trie results against Pure Poptrie...\n");
-  for (i = 0; i < 1000; i++) {
-    u32 got_pop = poptrie4_lookup(pop4, queries[i]);
-    u32 got_hps = hpstrie4_lookup(hps4, queries[i]);
-#ifndef POPTRIE_INDEX_ONLY
-    assert(got_pop == got_hps);
-#else
-    assert((got_pop == 0xFFFFFFFF) == (got_hps == 0xFFFFFFFF));
-#endif
+  for (i = 0; i < num_lookups; i++) {
+    u32 got_pop;
+    u32 got_hps;
+    int pop_found = poptrie4_lookup_ex(pop4, queries[i], &got_pop);
+    int hps_found = hpstrie4_lookup_ex(hps4, queries[i], &got_hps);
+    assert(pop_found == hps_found);
+    if (pop_found) {
+      assert(pop4_result_value(pop4, got_pop) ==
+             hps4_result_value(hps4, got_hps));
+    }
   }
   printf("Verification passed!\n");
 
@@ -537,6 +598,8 @@ static void insert_ipv4_range(arena_t *a, rib4_node_t **rib, u32 start, u32 end,
       max_len--;
     }
     rib4_insert(a, rib, start, max_len, value);
+    if (max_len == 0)
+      break;
     u32 size = 1U << (32 - max_len);
     if (start > 0xFFFFFFFF - size) {
       break; /* Prevent overflow */
@@ -610,6 +673,10 @@ static int run_dbip_benchmark(const char *filepath) {
   /* Run lookups */
   int num_lookups = 10000000;
   u32 *queries = malloc(sizeof(u32) * (size_t)num_lookups);
+  if (!queries) {
+    arena_destroy(&a);
+    return -1;
+  }
   int i;
   for (i = 0; i < num_lookups; i++) {
     queries[i] = ((u32)rand() << 16) | (u32)rand();
@@ -617,10 +684,21 @@ static int run_dbip_benchmark(const char *filepath) {
 
 #ifdef POPTRIE_INDEX_ONLY
   u32 *pop_val = malloc(sizeof(u32) * pop->leaves_len);
+  if (!pop_val) {
+    free(queries);
+    arena_destroy(&a);
+    return -1;
+  }
   for (i = 0; i < (int)pop->leaves_len; i++)
     pop_val[i] = i + 5;
   u32 *hps_val =
       malloc(sizeof(u32) * (hps->leaves_len + hps->succinct_leaves_len));
+  if (!hps_val) {
+    free(pop_val);
+    free(queries);
+    arena_destroy(&a);
+    return -1;
+  }
   for (i = 0; i < (int)(hps->leaves_len + hps->succinct_leaves_len); i++)
     hps_val[i] = i + 5;
 #endif
